@@ -286,7 +286,7 @@ async def enriquecer_tmdb_e_imdb(client: httpx.AsyncClient, query: str, categori
         "banner_url": "",
         "sinopse": "",
         "genero": "",
-        "ano": imdb_info.get("ano_imdb") or 2026,
+        "ano": imdb_info.get("ano_imdb") or None,
         "media_type": imdb_info.get("tipo_imdb", ""),
         "achou": bool(imdb_info.get("capa_imdb")),
     }
@@ -1182,3 +1182,55 @@ async def tmdb_season_proxy(tmdb_id: int, temporada: int):
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Falha ao consultar temporada TMDB")
         return r.json()
+
+_TRENDING_CACHE = {"exp": 0.0, "semana": [], "mes": []}
+
+@app.get("/tmdb/trending")
+async def tmdb_trending_proxy():
+    import time as _tr_time
+    agora = _tr_time.time()
+    if _TRENDING_CACHE["exp"] > agora and (_TRENDING_CACHE["semana"] or _TRENDING_CACHE["mes"]):
+        return {"semana": _TRENDING_CACHE["semana"], "mes": _TRENDING_CACHE["mes"], "cache": True}
+
+    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    if not tmdb_key:
+        return {"semana": [], "mes": [], "erro": "TMDB_API_KEY ausente"}
+
+    semana_ids = []
+    mes_ids = []
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        for pg in (1, 2, 3):
+            try:
+                r = await client.get(
+                    "https://api.themoviedb.org/3/trending/all/week",
+                    params={"api_key": tmdb_key, "language": "pt-BR", "page": pg},
+                )
+                if r.status_code == 200:
+                    for item in (r.json().get("results") or []):
+                        tid = item.get("id")
+                        if tid and tid not in semana_ids:
+                            semana_ids.append(tid)
+            except Exception:
+                pass
+
+        for endpoint in ("movie", "tv"):
+            for pg in (1, 2):
+                try:
+                    r = await client.get(
+                        f"https://api.themoviedb.org/3/{endpoint}/popular",
+                        params={"api_key": tmdb_key, "language": "pt-BR", "page": pg},
+                    )
+                    if r.status_code == 200:
+                        for item in (r.json().get("results") or []):
+                            tid = item.get("id")
+                            if tid and tid not in mes_ids:
+                                mes_ids.append(tid)
+                except Exception:
+                    pass
+
+    if semana_ids or mes_ids:
+        _TRENDING_CACHE["semana"] = semana_ids
+        _TRENDING_CACHE["mes"] = mes_ids
+        _TRENDING_CACHE["exp"] = agora + (6 * 3600)
+
+    return {"semana": semana_ids, "mes": mes_ids, "cache": False}
