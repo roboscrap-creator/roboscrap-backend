@@ -5,7 +5,7 @@ import urllib.parse
 from typing import Optional, List
 from fastapi.responses import StreamingResponse
 from fastapi import Request, FastAPI, HTTPException, BackgroundTasks, Header, Depends
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
 APP_SECRET = os.getenv("CINEMAX_APP_SECRET", "").strip()
 
@@ -486,7 +486,7 @@ def parse_m3u_or_text_content(conteudo: str) -> list:
             for u in encontrados:
                 fmt = detect_stream_format(u)
                 itens.append({
-                    "titulo": meta_atual.get("titulo") or titulo_inline or limpar_nome_torrent(u.split("/")[-1]),
+                    "titulo": meta_atual.get("titulo") or titulo_inline or _limpar_nome_stream(u.split("/")[-1]),
                     "url": u,
                     "formato": fmt,
                     "tipo": "tv" if fmt in ("TS", "M3U8", "MPD") else "filme",
@@ -500,7 +500,7 @@ def parse_m3u_or_text_content(conteudo: str) -> list:
         titulo_final = meta_atual.get("titulo") or titulo_inline
         if not titulo_final:
             raw_name = unquote(url_candidata.split("?")[0].rstrip("/").split("/")[-1])
-            titulo_final = limpar_nome_torrent(re.sub(r'\.(m3u8|ts|mpd|m3u|mp4|mkv|avi)$', '', raw_name, flags=re.IGNORECASE)) or f"Stream {fmt}"
+            titulo_final = _limpar_nome_stream(re.sub(r'\.(m3u8|ts|mpd|m3u|mp4|mkv|avi)$', '', raw_name, flags=re.IGNORECASE)) or f"Stream {fmt}"
 
         grupo_low = (meta_atual.get("grupo") or "").lower()
         tit_low = titulo_final.lower()
@@ -717,7 +717,7 @@ _status_lote = {"rodando": False, "mensagem": "Nenhum lote executado ainda."}
 async def _processar_lote_bg(req: LoteInteligenteReq):
     global _status_lote
     sb_url = (req.supabase_url or os.getenv("SUPABASE_URL", "https://kuziampmbltqdqkqyrlb.supabase.co")).rstrip("/")
-    sb_key = req.supabase_key or os.getenv("SUPABASE_KEY", "")
+    sb_key = req.supabase_key or os.getenv("SUPABASE_SERVICE_KEY", "")
     tmdb_key = req.tmdb_key or os.getenv("TMDB_KEY", "")
     if not sb_key:
         _status_lote = {"rodando": False, "mensagem": "Erro: SUPABASE_KEY ausente."}
@@ -883,7 +883,8 @@ class _TorBoxRequest(_TBBaseModel):
 
 
 
-@app.get("/ping")
+# rota /ping duplicada removida
+@app.get("/ping-check")
 async def health_ping():
     return {"ok": True, "service": "roboscrap-backend"}
 
