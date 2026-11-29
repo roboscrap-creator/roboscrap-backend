@@ -3,7 +3,8 @@ import os
 import re
 import urllib.parse
 from typing import Optional, List
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends
+from fastapi.responses import StreamingResponse
+from fastapi import Request, FastAPI, HTTPException, BackgroundTasks, Header, Depends
 from urllib.parse import urlparse
 
 APP_SECRET = os.getenv("CINEMAX_APP_SECRET", "").strip()
@@ -881,31 +882,27 @@ class _TorBoxRequest(_TBBaseModel):
     magnet: str
 
 
-@app.post("/stream-torbox", dependencies=[Depends(verificar_app_secret)])
-async def stream_torbox(req: _TorBoxRequest):
+
+@app.get("/ping")
+async def health_ping():
+    return {"ok": True, "service": "roboscrap-backend"}
+
+async def _obter_link_bruto_torbox(magnet: str, info_hash: str) -> tuple[str, str, str]:
     api_key = _tb_os.getenv("TORBOX_API_KEY", "").strip()
-    cdn_host = _tb_os.getenv("GCORE_CDN_HOST", "").strip()
     if not api_key:
         raise _TBHTTPException(status_code=500, detail="TORBOX_API_KEY nao configurada")
-    if not (req.magnet or "").strip().lower().startswith("magnet:?xt=urn:btih:"):
-        raise _TBHTTPException(status_code=400, detail="Link negado: obrigatório prefixo magnet:?xt=urn:btih:")
 
-    m = _tb_re.search(r"btih:([a-zA-Z0-9]{32,40})", req.magnet, _tb_re.IGNORECASE)
-    info_hash = m.group(1).lower() if m else req.magnet.strip()
-
-    # 1. Retorna imediatamente do cache se valido (< 4h)
     agora = _tb_time.time()
     cached = _TB_CACHE.get(info_hash)
-    if cached and cached["exp"] > agora:
-        return {"url": cached["url"], "file_name": cached["file_name"], "source": "torbox-cache"}
+    if cached and cached.get("raw_url") and cached["exp"] > agora:
+        return cached["raw_url"], cached["file_name"], "torbox-cache"
 
-    # 2. Evita multiplas requisicoes simultaneas para o mesmo filme
     lock = _TB_LOCKS.setdefault(info_hash, _tb_asyncio.Lock())
     async with lock:
         agora = _tb_time.time()
         cached = _TB_CACHE.get(info_hash)
-        if cached and cached["exp"] > agora:
-            return {"url": cached["url"], "file_name": cached["file_name"], "source": "torbox-cache"}
+        if cached and cached.get("raw_url") and cached["exp"] > agora:
+            return cached["raw_url"], cached["file_name"], "torbox-cache"
 
         tb_base = "https://api.torbox.app/v1/api"
         headers = {"Authorization": f"Bearer {api_key}"}
@@ -914,7 +911,7 @@ async def stream_torbox(req: _TorBoxRequest):
             add_res = await client.post(
                 f"{tb_base}/torrents/createtorrent",
                 headers=headers,
-                data={"magnet": req.magnet, "seed": "1", "allow_zip": "false"},
+                data={"magnet": magnet, "seed": "1", "allow_zip": "false"},
             )
             add_data = add_res.json()
             if not add_data.get("success") and "ALREADY" not in str(add_data.get("detail", "")).upper():
@@ -956,20 +953,84 @@ async def stream_torbox(req: _TorBoxRequest):
                 params={"token": api_key, "torrent_id": torrent_id, "file_id": file_id},
             )
             dl_data = dl_res.json()
-            stream_url = dl_data.get("data")
-            if not dl_data.get("success") or not stream_url:
+            raw_url = dl_data.get("data")
+            if not dl_data.get("success") or not raw_url:
                 raise _TBHTTPException(status_code=502, detail="Falha ao gerar link HTTPS no TorBox")
 
-            if cdn_host:
-                stream_url = _tb_re.sub(r"^https?://[^/]+", f"https://{cdn_host}", stream_url)
-
             _TB_CACHE[info_hash] = {
-                "url": stream_url,
+                "raw_url": raw_url,
+                "magnet": magnet,
                 "file_name": file_name,
                 "exp": _tb_time.time() + _TB_TTL_SECONDS,
             }
-            return {"url": stream_url, "file_name": file_name, "source": "torbox"}
+            return raw_url, file_name, "torbox"
 
+@app.api_route("/cdn-stream/{info_hash}", methods=["GET", "HEAD"])
+async def cdn_stream_proxy(info_hash: str, request: Request):
+    clean_hash = _tb_re.sub(r"[^a-zA-Z0-9]", "", info_hash).lower()
+    if len(clean_hash) < 32:
+        raise _TBHTTPException(status_code=400, detail="info_hash inválido")
+
+    cached = _TB_CACHE.get(clean_hash)
+    magnet = (cached or {}).get("magnet") or f"magnet:?xt=urn:btih:{clean_hash}"
+    raw_url, file_name, _ = await _obter_link_bruto_torbox(magnet, clean_hash)
+
+    req_headers = {"User-Agent": "CineMAX-CDN-Origin/1.0"}
+    range_header = request.headers.get("range")
+    if range_header:
+        req_headers["Range"] = range_header
+
+    client = _tb_httpx.AsyncClient(timeout=None, follow_redirects=True)
+    upstream_req = client.build_request(request.method, raw_url, headers=req_headers)
+    upstream_resp = await client.send(upstream_req, stream=True)
+
+    if upstream_resp.status_code in (403, 404, 410):
+        await upstream_resp.aclose()
+        await client.aclose()
+        _TB_CACHE.pop(clean_hash, None)
+        raw_url, file_name, _ = await _obter_link_bruto_torbox(magnet, clean_hash)
+        client = _tb_httpx.AsyncClient(timeout=None, follow_redirects=True)
+        upstream_req = client.build_request(request.method, raw_url, headers=req_headers)
+        upstream_resp = await client.send(upstream_req, stream=True)
+
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=86400, s-maxage=86400",
+        "Access-Control-Allow-Origin": "*",
+    }
+    for h in ("content-length", "content-range", "content-type", "etag", "last-modified"):
+        if h in upstream_resp.headers:
+            resp_headers[h.title()] = upstream_resp.headers[h]
+    if "Content-Type" not in resp_headers:
+        resp_headers["Content-Type"] = "video/mp4" if file_name.lower().endswith(".mp4") else "video/x-matroska"
+
+    async def iter_chunks():
+        try:
+            async for chunk in upstream_resp.aiter_bytes(chunk_size=262144):
+                yield chunk
+        finally:
+            await upstream_resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        iter_chunks(),
+        status_code=upstream_resp.status_code,
+        headers=resp_headers,
+    )
+
+@app.post("/stream-torbox", dependencies=[Depends(verificar_app_secret)])
+async def stream_torbox(req: _TorBoxRequest):
+    if not (req.magnet or "").strip().lower().startswith("magnet:?xt=urn:btih:"):
+        raise _TBHTTPException(status_code=400, detail="Link negado: obrigatório prefixo magnet:?xt=urn:btih:")
+
+    m = _tb_re.search(r"btih:([a-zA-Z0-9]{32,40})", req.magnet, _tb_re.IGNORECASE)
+    info_hash = m.group(1).lower() if m else req.magnet.strip()
+
+    raw_url, file_name, source = await _obter_link_bruto_torbox(req.magnet.strip(), info_hash)
+    cdn_host = (_tb_os.getenv("GCORE_CDN_HOST", "") or "my-site-nxygruop.gcorecdn.com").strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+    stream_url = f"https://{cdn_host}/cdn-stream/{info_hash}" if cdn_host else raw_url
+
+    return {"url": stream_url, "file_name": file_name, "source": f"{source}+gcore"}
 
 # ==========================================
 # BUSCA E CONVERSAO DE LEGENDAS ONLINE
