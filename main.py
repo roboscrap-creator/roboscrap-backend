@@ -1700,7 +1700,7 @@ async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
             r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
             if r.status_code != 200 or len(r.text) < 500:
                 continue
-            blocos = re.split(r'class=["'][^"']*gamecard[^"']*["']', r.text, flags=re.I)
+            blocos = re.split(r"gamecard", r.text, flags=re.I)
             for bl in blocos[1:60]:
                 txt = re.sub(r"<[^>]+>", " ", bl)
                 txt = re.sub(r"\s+", " ", txt).strip()
