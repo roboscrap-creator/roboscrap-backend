@@ -1235,3 +1235,155 @@ async def tmdb_trending_proxy():
         _TRENDING_CACHE["exp"] = agora + (6 * 3600)
 
     return {"semana": semana_ids, "mes": mes_ids, "cache": False}
+
+
+# ==============================================================================
+# ROTAS DE PLATAFORMAS TMDB BR E SINCRONIZACAO DE NOTAS IMDB
+# ==============================================================================
+_PROVIDER_CACHE: dict[str, dict] = {}
+
+PLATAFORMAS_TMDB = {
+    "netflix": {"providers": "8", "networks": "213"},
+    "prime video": {"providers": "119", "networks": "1024"},
+    "hbo max": {"providers": "1899|384", "networks": "49|3186"},
+    "disney+": {"providers": "337", "networks": "2739"},
+    "espn": {"providers": "", "networks": "29"},
+    "telecine": {"providers": "227", "networks": ""},
+}
+
+
+@app.get("/tmdb/provider-ids")
+async def tmdb_provider_ids(plataforma: str):
+    chave = plataforma.strip().lower()
+    cfg = PLATAFORMAS_TMDB.get(chave)
+    if not cfg:
+        return {"tmdb_ids": [], "titulos": []}
+
+    agora = _tb_time.time()
+    cached = _PROVIDER_CACHE.get(chave)
+    if cached and cached["exp"] > agora:
+        return {"tmdb_ids": cached["ids"], "titulos": cached["titulos"], "cache": True}
+
+    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    if not tmdb_key:
+        return {"tmdb_ids": [], "titulos": []}
+
+    ids_encontrados = set()
+    titulos_encontrados = set()
+
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        for media_type in ("movie", "tv"):
+            for pg in range(1, 6):
+                params = {
+                    "api_key": tmdb_key,
+                    "language": "pt-BR",
+                    "watch_region": "BR",
+                    "sort_by": "popularity.desc",
+                    "page": pg,
+                }
+                if cfg["providers"]:
+                    params["with_watch_providers"] = cfg["providers"]
+                elif media_type == "tv" and cfg["networks"]:
+                    params["with_networks"] = cfg["networks"]
+                else:
+                    continue
+
+                try:
+                    r = await client.get(f"https://api.themoviedb.org/3/discover/{media_type}", params=params)
+                    if r.status_code == 200:
+                        for item in (r.json().get("results") or []):
+                            tid = item.get("id")
+                            if tid:
+                                ids_encontrados.add(int(tid))
+                            t = (item.get("title") or item.get("name") or "").strip().lower()
+                            if t:
+                                titulos_encontrados.add(t)
+                except Exception:
+                    pass
+
+        if cfg["networks"]:
+            for pg in range(1, 5):
+                try:
+                    r = await client.get(
+                        "https://api.themoviedb.org/3/discover/tv",
+                        params={
+                            "api_key": tmdb_key,
+                            "language": "pt-BR",
+                            "with_networks": cfg["networks"],
+                            "sort_by": "popularity.desc",
+                            "page": pg,
+                        },
+                    )
+                    if r.status_code == 200:
+                        for item in (r.json().get("results") or []):
+                            tid = item.get("id")
+                            if tid:
+                                ids_encontrados.add(int(tid))
+                            t = (item.get("name") or "").strip().lower()
+                            if t:
+                                titulos_encontrados.add(t)
+                except Exception:
+                    pass
+
+    res_ids = list(ids_encontrados)
+    res_tits = list(titulos_encontrados)
+    if res_ids:
+        _PROVIDER_CACHE[chave] = {
+            "ids": res_ids,
+            "titulos": res_tits,
+            "exp": agora + (12 * 3600),
+        }
+    return {"tmdb_ids": res_ids, "titulos": res_tits, "cache": False}
+
+
+@app.post("/catalog/sync-notas")
+async def sync_notas_imdb_lote(background_tasks: BackgroundTasks, limite: int = 250):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    if not sb_key or not tmdb_key:
+        raise HTTPException(status_code=500, detail="Chaves SUPABASE_SERVICE_KEY ou TMDB_API_KEY ausentes.")
+
+    async def _worker_sync():
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            r = await client.get(
+                f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,tmdb_id,titulo,categoria,nota_imdb&or=(nota_imdb.is.null,nota_imdb.lte.0)&categoria=neq.TV%20Ao%20Vivo&limit={limite}",
+                headers=sb_headers(sb_key),
+            )
+            if r.status_code != 200:
+                return
+            rows = r.json() or []
+            cache_local = {}
+            for row in rows:
+                tit = (row.get("titulo") or "").strip()
+                cat = (row.get("categoria") or "Filme").strip()
+                tid = row.get("tmdb_id")
+                chave = f"{tid or tit.lower()}"
+                nota = cache_local.get(chave)
+
+                if nota is None:
+                    if tid:
+                        mtype = "tv" if ("série" in cat.lower() or "serie" in cat.lower() or "anime" in cat.lower()) else "movie"
+                        rt = await client.get(f"https://api.themoviedb.org/3/{mtype}/{tid}", params={"api_key": tmdb_key})
+                        if rt.status_code == 200:
+                            v = rt.json().get("vote_average")
+                            if v and float(v) > 0:
+                                nota = round(float(v), 1)
+                    if not nota and tit:
+                        meta = await enriquecer_tmdb_e_imdb(client, tit, cat, tmdb_key)
+                        nota = meta.get("nota_imdb")
+                        if not tid and meta.get("tmdb_id"):
+                            tid = meta.get("tmdb_id")
+                    cache_local[chave] = nota or 0.0
+
+                if nota and nota > 0:
+                    patch_body = {"nota_imdb": nota}
+                    if tid and not row.get("tmdb_id"):
+                        patch_body["tmdb_id"] = tid
+                    await client.patch(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?id=eq.{row['id']}",
+                        headers=sb_headers(sb_key),
+                        json=patch_body,
+                    )
+
+    background_tasks.add_task(_worker_sync)
+    return {"ok": True, "mensagem": f"Sincronização de notas IMDb iniciada em segundo plano (até {limite} obras)."}
