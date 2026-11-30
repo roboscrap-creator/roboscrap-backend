@@ -1659,6 +1659,8 @@ async def limpar_adultos_catalogo():
     return {"ok": True, "adultos_removidos": desativados}
 
 _SPORTS_CACHE = {"exp": 0.0, "jogos": []}
+_EPG_SPORTS_CACHE = {"exp": 0.0, "canais": []}
+
 _LIGAS_ESPN = [
     ("soccer", "bra.1", "Brasileirão Série A", 100),
     ("soccer", "conmebol.libertadores", "Libertadores", 98),
@@ -1677,6 +1679,7 @@ _BLOQUEAR_ESPORTE = (
     "série b", "serie b", "série c", "serie c", "série d", "serie d",
     "2ª divisão", "segunda divisão", "segunda divisao", "championship", "2. bundesliga",
 )
+_EMISSORAS_US = ("espn+", "paramount+", "peacock", "cbs", "nbc", "usa net", "fox deportes", "tudn", "fubo", "beIN")
 
 def _norm_esporte(s: str) -> str:
     s = (s or "").lower()
@@ -1690,8 +1693,8 @@ def _eh_jogo_bloqueado(texto: str) -> bool:
 
 async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
     canais_br = (
-        "Globo", "SporTV", "Premiere", "ESPN", "Disney+", "TNT", "Max", "HBO",
-        "CazéTV", "CazeTV", "BandSports", "Band", "SBT", "Record", "Paramount+",
+        "CazéTV", "CazeTV", "Disney+", "Globo", "SporTV", "Premiere", "ESPN",
+        "TNT", "Max", "HBO", "BandSports", "Band", "SBT", "Record",
         "Prime Video", "DAZN", "Combate", "Nosso Futebol", "YouTube", "Goat",
     )
     extraidos = []
@@ -1701,7 +1704,10 @@ async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
             if r.status_code != 200 or len(r.text) < 500:
                 continue
             blocos = re.split(r"gamecard", r.text, flags=re.I)
-            for bl in blocos[1:60]:
+            if len(blocos) < 3:
+                txt_all = re.sub(r"<[^>]+>", " ", r.text)
+                blocos = re.split(r"(?=\b\d{2}:\d{2}\b)", txt_all)
+            for bl in blocos[1:80]:
                 txt = re.sub(r"<[^>]+>", " ", bl)
                 txt = re.sub(r"\s+", " ", txt).strip()
                 if not txt or _eh_jogo_bloqueado(txt):
@@ -1715,6 +1721,71 @@ async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
             pass
     return extraidos
 
+async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient) -> list:
+    import base64 as _b64
+    agora = _tb_time.time()
+    if _EPG_SPORTS_CACHE["exp"] > agora and _EPG_SPORTS_CACHE["canais"]:
+        return _EPG_SPORTS_CACHE["canais"]
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        return []
+    try:
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,url_stream&link_ativo=eq.true&or=(titulo.ilike.*caze*,titulo.ilike.*disney*,titulo.ilike.*espn*,titulo.ilike.*sportv*,titulo.ilike.*premiere*,titulo.ilike.*tnt*,titulo.ilike.*band*sport*,titulo.ilike.*combate*,titulo.ilike.*paramount*,titulo.ilike.*globo*)&limit=60",
+            headers=sb_headers(sb_key),
+            timeout=8.0,
+        )
+        if r.status_code != 200:
+            return []
+        rows = r.json() or []
+    except Exception:
+        return []
+
+    sem = _tb_asyncio.Semaphore(10)
+    def _dec(raw):
+        s = str(raw or "").strip()
+        try:
+            return _b64.b64decode(s).decode("utf-8", errors="ignore")
+        except Exception:
+            return s
+
+    async def _fetch_epg(row):
+        async with sem:
+            tit = str(row.get("titulo") or "").strip()
+            u_raw = str(row.get("url_stream") or "").strip()
+            pu = urlparse(u_raw)
+            segs = [x for x in pu.path.split("/") if x]
+            user = pwd = sid = ""
+            if len(segs) >= 4 and segs[0] in ("live", "movie"):
+                user, pwd, sid = segs[1], segs[2], re.sub(r"\.[a-zA-Z0-9]+$", "", segs[3])
+            elif len(segs) == 3:
+                user, pwd, sid = segs[0], segs[1], re.sub(r"\.[a-zA-Z0-9]+$", "", segs[2])
+            if not (pu.netloc and user and pwd and sid):
+                return None
+            epg_url = f"{pu.scheme}://{pu.netloc}/player_api.php?username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}&action=get_short_epg&stream_id={sid}&limit=6"
+            try:
+                repg = await client.get(epg_url, timeout=4.0)
+                if repg.status_code != 200:
+                    return None
+                listings = (repg.json() or {}).get("epg_listings") or []
+                textos = []
+                for it in listings:
+                    if isinstance(it, dict):
+                        textos.append(_dec(it.get("title")) + " " + _dec(it.get("description")))
+                junto = _norm_esporte(" ".join(textos))
+                if junto:
+                    return {"titulo": tit, "epg_norm": junto}
+            except Exception:
+                pass
+            return None
+
+    res = await _tb_asyncio.gather(*[_fetch_epg(rw) for rw in rows[:45]], return_exceptions=True)
+    validos = [x for x in res if isinstance(x, dict)]
+    if validos:
+        _EPG_SPORTS_CACHE["canais"] = validos
+        _EPG_SPORTS_CACHE["exp"] = agora + 900
+    return validos
+
 @app.get("/sports/jogos-do-dia")
 async def sports_jogos_do_dia(forcar: bool = False):
     from datetime import datetime, timedelta
@@ -1723,7 +1794,10 @@ async def sports_jogos_do_dia(forcar: bool = False):
         return {"jogos": _SPORTS_CACHE["jogos"], "cache": True}
 
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        fntv_lista = await _buscar_canais_futebolnatv(client)
+        fntv_lista, epg_canais = await _tb_asyncio.gather(
+            _buscar_canais_futebolnatv(client),
+            _buscar_epg_canais_esportivos(client),
+        )
 
         def _casar_emissora_fntv(casa: str, fora: str, emissora_atual: str) -> str:
             c1, c2 = _norm_esporte(casa), _norm_esporte(fora)
@@ -1735,7 +1809,22 @@ async def sports_jogos_do_dia(forcar: bool = False):
                 t = item["texto_norm"]
                 if (len(c1) >= 5 and c1 in t) or (len(c2) >= 5 and c2 in t):
                     return item["emissora"]
+            low_em = (emissora_atual or "").lower()
+            if any(us in low_em for us in _EMISSORAS_US):
+                return ""
             return emissora_atual
+
+        def _casar_canal_epg(casa: str, fora: str) -> str:
+            c1, c2 = _norm_esporte(casa), _norm_esporte(fora)
+            for c in epg_canais:
+                t = c["epg_norm"]
+                if (len(c1) >= 4 and c1 in t) and (len(c2) >= 4 and c2 in t):
+                    return c["titulo"]
+            for c in epg_canais:
+                t = c["epg_norm"]
+                if (len(c1) >= 5 and c1 in t) or (len(c2) >= 5 and c2 in t):
+                    return c["titulo"]
+            return ""
 
         async def _buscar_janela(dias: int):
             encontrados, vistos = [], set()
@@ -1782,6 +1871,7 @@ async def sports_jogos_do_dia(forcar: bool = False):
                             if names:
                                 emissora = str(names[0])
                         emissora = _casar_emissora_fntv(t_casa, t_fora, emissora)
+                        canal_epg = _casar_canal_epg(t_casa, t_fora)
                         out.append({
                             "id": str(ev.get("id") or f"{slug}_{t_casa}_{t_fora}"),
                             "campeonato": nome_liga,
@@ -1795,7 +1885,8 @@ async def sports_jogos_do_dia(forcar: bool = False):
                             "clock": str(st.get("displayClock") or ""),
                             "date": str(ev.get("date") or ""),
                             "emissora": emissora,
-                            "prioridade": prio + (600 if ao_vivo else 180) + (40 if emissora else 0),
+                            "canalExato": canal_epg,
+                            "prioridade": prio + (600 if ao_vivo else 180) + (50 if canal_epg else (30 if emissora else 0)),
                         })
                     return out
                 except Exception:
@@ -1821,4 +1912,4 @@ async def sports_jogos_do_dia(forcar: bool = False):
     if top:
         _SPORTS_CACHE["jogos"] = top
         _SPORTS_CACHE["exp"] = agora + 600
-    return {"jogos": top, "fntv_match_pool": len(fntv_lista), "cache": False}
+    return {"jogos": top, "epg_lidos": len(epg_canais), "fntv_lidos": len(fntv_lista), "cache": False}
