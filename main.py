@@ -87,6 +87,18 @@ TMDB_API_KEY = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip(
 
 INDICE_M3U: List[dict] = []
 
+
+TERMOS_ADULTOS = (
+    "xxx", "porn", "porno", "sexo", "sexy", "adulto", "adultos", "+18", "18+",
+    "playboy", "sextreme", "venus", "privê", "prive", "redtube", "xvideos",
+    "brazzers", "bangbros", "penthouse", "hustler", "erotic", "erotico",
+    "onlyfans", "hot ", "canal adulto", "hotzone", "sexyhot", "sex prive",
+)
+
+def eh_conteudo_adulto(titulo: str = "", grupo: str = "", url: str = "") -> bool:
+    txt = f" {titulo} {grupo} {url} ".lower()
+    return any(t in txt for t in TERMOS_ADULTOS)
+
 DOMINIOS_MORTOS = (
     "0.0.0.0",
     "lh3.googleusercontent.com",
@@ -211,7 +223,7 @@ def parse_lista_mista(conteudo: str) -> List[dict]:
                 "logo": logo_match.group(1) if logo_match else "",
             }
         elif linha.startswith("http://") or linha.startswith("https://") or linha.lower().startswith("magnet:?"):
-            if url_morta(linha):
+            if url_morta(linha) or eh_conteudo_adulto(meta_atual['raw_title'] if meta_atual else '', meta_atual['grupo'] if meta_atual else '', linha):
                 meta_atual = None
                 continue
             raw_title = meta_atual["raw_title"] if meta_atual else ""
@@ -762,7 +774,7 @@ async def _processar_lote_bg(req: LoteInteligenteReq):
                     m_grp = re.search(r'group-title="([^"]*)"', l, flags=re.I)
                     ultimo_grupo = m_grp.group(1).strip() if m_grp else ""
                 elif l.startswith("http") or l.lower().startswith("magnet:?"):
-                    if not url_morta(l):
+                    if not url_morta(l) and not eh_conteudo_adulto(ultimo_nome, ultimo_grupo, l):
                         itens_brutos.append((l, ultimo_nome, ultimo_grupo))
                     ultimo_nome, ultimo_grupo = "", ""
 
@@ -1612,3 +1624,201 @@ async def listar_links_quebrados(limite: int = 100):
         )
         itens = r.json() if r.status_code == 200 else []
         return {"total": len(itens), "itens": itens}
+
+
+# ==============================================================================
+# 4. LIMPEZA DE ADULTOS + JOGOS REAIS (CRUZAMENTO ESPN + FUTEBOLNATV)
+# ==============================================================================
+@app.post("/catalog/limpar-adultos")
+async def limpar_adultos_catalogo():
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    desativados = 0
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for off in range(0, 10000, 1000):
+            r = await client.get(
+                f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,titulo,categoria,genero,url_stream&link_ativo=eq.true&limit=1000&offset={off}",
+                headers=sb_headers(sb_key),
+            )
+            if r.status_code not in (200, 206):
+                break
+            rows = r.json() or []
+            if not rows:
+                break
+            for row in rows:
+                if eh_conteudo_adulto(str(row.get("titulo") or ""), f"{row.get('categoria') or ''} {row.get('genero') or ''}", str(row.get("url_stream") or "")):
+                    await client.patch(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?id=eq.{row['id']}",
+                        headers=sb_headers(sb_key),
+                        json={"link_ativo": False, "aprovado": False},
+                    )
+                    desativados += 1
+            if len(rows) < 1000:
+                break
+    return {"ok": True, "adultos_removidos": desativados}
+
+_SPORTS_CACHE = {"exp": 0.0, "jogos": []}
+_LIGAS_ESPN = [
+    ("soccer", "bra.1", "Brasileirão Série A", 100),
+    ("soccer", "conmebol.libertadores", "Libertadores", 98),
+    ("soccer", "bra.copa_do_brasil", "Copa do Brasil", 96),
+    ("soccer", "uefa.champions", "Champions League", 95),
+    ("soccer", "conmebol.sudamericana", "Sul-Americana", 90),
+    ("soccer", "eng.1", "Premier League", 88),
+    ("soccer", "esp.1", "La Liga", 86),
+    ("soccer", "ita.1", "Serie A Itália", 84),
+    ("soccer", "ger.1", "Bundesliga", 82),
+    ("soccer", "fra.1", "Ligue 1", 80),
+    ("basketball", "nba", "NBA", 87),
+]
+_BLOQUEAR_ESPORTE = (
+    "sub-20", "sub 20", "sub20", "u-20", "u20", "sub-17", "sub 17", "sub-23",
+    "série b", "serie b", "série c", "serie c", "série d", "serie d",
+    "2ª divisão", "segunda divisão", "segunda divisao", "championship", "2. bundesliga",
+)
+
+def _norm_esporte(s: str) -> str:
+    s = (s or "").lower()
+    for a, b in (("á","a"),("à","a"),("â","a"),("ã","a"),("é","e"),("ê","e"),("í","i"),("ó","o"),("ô","o"),("õ","o"),("ú","u"),("ç","c")):
+        s = s.replace(a, b)
+    return re.sub(r"[^a-z0-9\s]", " ", s).strip()
+
+def _eh_jogo_bloqueado(texto: str) -> bool:
+    low = (texto or "").lower()
+    return any(b in low for b in _BLOQUEAR_ESPORTE)
+
+async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
+    canais_br = (
+        "Globo", "SporTV", "Premiere", "ESPN", "Disney+", "TNT", "Max", "HBO",
+        "CazéTV", "CazeTV", "BandSports", "Band", "SBT", "Record", "Paramount+",
+        "Prime Video", "DAZN", "Combate", "Nosso Futebol", "YouTube", "Goat",
+    )
+    extraidos = []
+    for url in ("https://www.futebolnatv.com.br/jogos-hoje/", "https://www.futebolnatv.com.br/"):
+        try:
+            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+            if r.status_code != 200 or len(r.text) < 500:
+                continue
+            blocos = re.split(r'class=["'][^"']*gamecard[^"']*["']', r.text, flags=re.I)
+            for bl in blocos[1:60]:
+                txt = re.sub(r"<[^>]+>", " ", bl)
+                txt = re.sub(r"\s+", " ", txt).strip()
+                if not txt or _eh_jogo_bloqueado(txt):
+                    continue
+                achados = [c for c in canais_br if c.lower() in txt.lower()]
+                if achados:
+                    extraidos.append({"texto_norm": _norm_esporte(txt), "emissora": " / ".join(dict.fromkeys(achados[:2]))})
+            if extraidos:
+                break
+        except Exception:
+            pass
+    return extraidos
+
+@app.get("/sports/jogos-do-dia")
+async def sports_jogos_do_dia(forcar: bool = False):
+    from datetime import datetime, timedelta
+    agora = _tb_time.time()
+    if not forcar and _SPORTS_CACHE["exp"] > agora and _SPORTS_CACHE["jogos"]:
+        return {"jogos": _SPORTS_CACHE["jogos"], "cache": True}
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        fntv_lista = await _buscar_canais_futebolnatv(client)
+
+        def _casar_emissora_fntv(casa: str, fora: str, emissora_atual: str) -> str:
+            c1, c2 = _norm_esporte(casa), _norm_esporte(fora)
+            for item in fntv_lista:
+                t = item["texto_norm"]
+                if (len(c1) >= 4 and c1 in t) and (len(c2) >= 4 and c2 in t):
+                    return item["emissora"]
+            for item in fntv_lista:
+                t = item["texto_norm"]
+                if (len(c1) >= 5 and c1 in t) or (len(c2) >= 5 and c2 in t):
+                    return item["emissora"]
+            return emissora_atual
+
+        async def _buscar_janela(dias: int):
+            encontrados, vistos = [], set()
+            hoje = datetime.utcnow()
+            params_extra = {}
+            if dias > 0:
+                fim = hoje + timedelta(days=dias)
+                params_extra["dates"] = f"{hoje.strftime('%Y%m%d')}-{fim.strftime('%Y%m%d')}"
+
+            async def _fetch_liga(esporte, slug, nome_liga, prio):
+                url = f"https://site.api.espn.com/apis/site/v2/sports/{esporte}/{slug}/scoreboard"
+                try:
+                    r = await client.get(url, params=params_extra)
+                    if r.status_code != 200:
+                        return []
+                    out = []
+                    for ev in (r.json().get("events") or []):
+                        ev_name = str(ev.get("name") or "")
+                        if _eh_jogo_bloqueado(f"{nome_liga} {ev_name}"):
+                            continue
+                        comps = ev.get("competitions") or []
+                        if not comps:
+                            continue
+                        comp = comps[0]
+                        competitors = comp.get("competitors") or []
+                        if len(competitors) < 2:
+                            continue
+                        st = ev.get("status") or {}
+                        state = str((st.get("type") or {}).get("state") or "pre").lower()
+                        if state == "post":
+                            continue
+                        home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+                        away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+                        ht, at = home.get("team") or {}, away.get("team") or {}
+                        t_casa = str(ht.get("shortDisplayName") or ht.get("displayName") or "Time A")
+                        t_fora = str(at.get("shortDisplayName") or at.get("displayName") or "Time B")
+                        if _eh_jogo_bloqueado(f"{t_casa} {t_fora}"):
+                            continue
+                        ao_vivo = state == "in"
+                        emissora = ""
+                        bcasts = comp.get("broadcasts") or []
+                        if bcasts and isinstance(bcasts[0], dict):
+                            names = bcasts[0].get("names") or []
+                            if names:
+                                emissora = str(names[0])
+                        emissora = _casar_emissora_fntv(t_casa, t_fora, emissora)
+                        out.append({
+                            "id": str(ev.get("id") or f"{slug}_{t_casa}_{t_fora}"),
+                            "campeonato": nome_liga,
+                            "timeCasa": t_casa,
+                            "escudoCasa": str(ht.get("logo") or ""),
+                            "placarCasa": str(home.get("score") or "0"),
+                            "timeFora": t_fora,
+                            "escudoFora": str(at.get("logo") or ""),
+                            "placarFora": str(away.get("score") or "0"),
+                            "aoVivo": ao_vivo,
+                            "clock": str(st.get("displayClock") or ""),
+                            "date": str(ev.get("date") or ""),
+                            "emissora": emissora,
+                            "prioridade": prio + (600 if ao_vivo else 180) + (40 if emissora else 0),
+                        })
+                    return out
+                except Exception:
+                    return []
+
+            lotes = await _tb_asyncio.gather(*[_fetch_liga(*lg) for lg in _LIGAS_ESPN], return_exceptions=True)
+            for lote in lotes:
+                if not isinstance(lote, list):
+                    continue
+                for j in lote:
+                    if j["id"] not in vistos:
+                        vistos.add(j["id"])
+                        encontrados.append(j)
+            encontrados.sort(key=lambda x: (-x["prioridade"], x["date"]))
+            return encontrados[:16]
+
+        top = await _buscar_janela(0)
+        if len(top) < 6:
+            top = await _buscar_janela(14)
+        if len(top) < 6:
+            top = await _buscar_janela(30)
+
+    if top:
+        _SPORTS_CACHE["jogos"] = top
+        _SPORTS_CACHE["exp"] = agora + 600
+    return {"jogos": top, "fntv_match_pool": len(fntv_lista), "cache": False}
