@@ -1383,3 +1383,192 @@ async def sync_notas_imdb_lote(background_tasks: BackgroundTasks, limite: int = 
 
     background_tasks.add_task(_worker_sync)
     return {"ok": True, "mensagem": f"Sincronização de notas IMDb iniciada em segundo plano (até {limite} obras)."}
+
+
+# ==============================================================================
+# 1. WORKER AUTOMATICO DE PEDIDOS (pedidos_catalogo -> RoboScrap)
+# ==============================================================================
+_STATUS_PEDIDOS = {"rodando": False, "processados": 0, "atendidos": 0, "em_busca": 0, "mensagem": "Aguardando."}
+
+@app.get("/pedidos/status")
+async def status_pedidos():
+    return _STATUS_PEDIDOS
+
+@app.post("/pedidos/processar")
+async def processar_pedidos_pendentes(background_tasks: BackgroundTasks, limite: int = 30):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    if _STATUS_PEDIDOS.get("rodando"):
+        return {"ok": True, "mensagem": "Processamento de pedidos já está em andamento.", "status": _STATUS_PEDIDOS}
+
+    async def _worker_pedidos():
+        global _STATUS_PEDIDOS
+        _STATUS_PEDIDOS = {"rodando": True, "processados": 0, "atendidos": 0, "em_busca": 0, "mensagem": "Lendo pedidos pendentes..."}
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                r = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/pedidos_catalogo?select=id,titulo,tipo,observacao,status&status=eq.pendente&order=criado_em.asc&limit={limite}",
+                    headers=sb_headers(sb_key),
+                )
+                if r.status_code != 200:
+                    _STATUS_PEDIDOS["mensagem"] = f"Erro ao ler pedidos_catalogo (HTTP {r.status_code})."
+                    return
+                pedidos = r.json() or []
+                for ped in pedidos:
+                    pid = ped.get("id")
+                    tit = (ped.get("titulo") or "").strip()
+                    tipo = (ped.get("tipo") or "Filme").strip()
+                    if not pid or not tit:
+                        continue
+
+                    enc = urllib.parse.quote(tit)
+                    chk = await client.get(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,titulo&titulo=ilike.*{enc}*&limit=1",
+                        headers=sb_headers(sb_key),
+                    )
+                    ja_existe = chk.status_code == 200 and bool(chk.json())
+
+                    if ja_existe:
+                        novo_status = "atendido"
+                        obs = "Já disponível no catálogo CineMAX."
+                        _STATUS_PEDIDOS["atendidos"] += 1
+                    else:
+                        meta = await enriquecer_tmdb_e_imdb(client, tit, tipo, tmdb_key) if tmdb_key else {}
+                        match_m3u = next((i for i in INDICE_M3U if tit.lower() in (i.get("titulo") or "").lower()), None)
+                        if match_m3u and not url_morta(match_m3u.get("url_stream", "")):
+                            payload = {
+                                "tmdb_id": meta.get("tmdb_id"),
+                                "titulo": meta.get("titulo") or tit,
+                                "categoria": "Série" if meta.get("media_type") == "tv" else "Filme",
+                                "url_stream": match_m3u["url_stream"],
+                                "formato": match_m3u.get("formato", "mp4"),
+                                "capa_url": meta.get("capa_url") or match_m3u.get("capa_url", ""),
+                                "banner_url": meta.get("banner_url", ""),
+                                "sinopse": meta.get("sinopse", ""),
+                                "genero": meta.get("genero") or "Ação, Aventura",
+                                "ano": meta.get("ano") or 2026,
+                                "nota_imdb": meta.get("nota_imdb"),
+                                "aprovado": True,
+                                "link_ativo": True,
+                            }
+                            await client.post(f"{SUPABASE_URL}/rest/v1/catalogo_midia", headers=sb_headers(sb_key), json=payload)
+                            novo_status = "atendido"
+                            obs = f"Adicionado automaticamente via M3U (TMDB {meta.get('tmdb_id') or '-'})."
+                            _STATUS_PEDIDOS["atendidos"] += 1
+                        else:
+                            novo_status = "em_busca"
+                            obs = f"TMDB: {meta.get('tmdb_id') or 'N/A'} | Nota: {meta.get('nota_imdb') or '-'} | Aguardando fonte."
+                            _STATUS_PEDIDOS["em_busca"] += 1
+
+                    await client.patch(
+                        f"{SUPABASE_URL}/rest/v1/pedidos_catalogo?id=eq.{pid}",
+                        headers=sb_headers(sb_key),
+                        json={"status": novo_status, "observacao": obs},
+                    )
+                    _STATUS_PEDIDOS["processados"] += 1
+
+                _STATUS_PEDIDOS["mensagem"] = f"Concluído: {_STATUS_PEDIDOS['atendidos']} atendidos, {_STATUS_PEDIDOS['em_busca']} em busca."
+        except Exception as e:
+            _STATUS_PEDIDOS["mensagem"] = f"Erro: {e}"
+        finally:
+            _STATUS_PEDIDOS["rodando"] = False
+
+    background_tasks.add_task(_worker_pedidos)
+    return {"ok": True, "mensagem": f"Processamento de até {limite} pedidos iniciado no RoboScrap!"}
+
+
+# ==============================================================================
+# 2. SINCRONIZACAO EM MASSA DE NOTAS IMDB (PARALELA E CONTROLADA)
+# ==============================================================================
+_STATUS_SYNC_NOTAS = {"rodando": False, "lidos": 0, "atualizados": 0, "mensagem": "Aguardando."}
+
+@app.get("/catalog/sync-notas-status")
+async def sync_notas_status():
+    return _STATUS_SYNC_NOTAS
+
+@app.post("/catalog/sync-notas-massa")
+async def sync_notas_massa(background_tasks: BackgroundTasks, limite: int = 1500):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not sb_key or not tmdb_key:
+        raise HTTPException(status_code=500, detail="Chaves SUPABASE_SERVICE_KEY ou TMDB_API_KEY ausentes.")
+    if _STATUS_SYNC_NOTAS.get("rodando"):
+        return {"ok": True, "mensagem": "Sincronização em massa já está rodando.", "status": _STATUS_SYNC_NOTAS}
+
+    async def _worker_massa():
+        global _STATUS_SYNC_NOTAS
+        _STATUS_SYNC_NOTAS = {"rodando": True, "lidos": 0, "atualizados": 0, "mensagem": "Buscando obras sem nota no Supabase..."}
+        sem = _tb_asyncio.Semaphore(5)
+        cache_local = {}
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                rows = []
+                for off in range(0, limite, 500):
+                    take = min(500, limite - off)
+                    r = await client.get(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,tmdb_id,titulo,categoria,nota_imdb&or=(nota_imdb.is.null,nota_imdb.lte.0)&categoria=neq.TV%20Ao%20Vivo&limit={take}&offset={off}",
+                        headers=sb_headers(sb_key),
+                    )
+                    if r.status_code not in (200, 206):
+                        break
+                    lote = r.json() or []
+                    rows.extend(lote)
+                    if len(lote) < take:
+                        break
+
+                _STATUS_SYNC_NOTAS["lidos"] = len(rows)
+                _STATUS_SYNC_NOTAS["mensagem"] = f"Enriquecendo {len(rows)} obras com notas IMDb/TMDB..."
+
+                async def _proc_row(row):
+                    async with sem:
+                        tit = (row.get("titulo") or "").strip()
+                        cat = (row.get("categoria") or "Filme").strip()
+                        tid = row.get("tmdb_id")
+                        chave = f"{tid or tit.lower()}"
+                        nota = cache_local.get(chave)
+                        if nota is None:
+                            if tid:
+                                mtype = "tv" if ("série" in cat.lower() or "serie" in cat.lower() or "anime" in cat.lower()) else "movie"
+                                try:
+                                    rt = await client.get(f"https://api.themoviedb.org/3/{mtype}/{tid}", params={"api_key": tmdb_key})
+                                    if rt.status_code == 200:
+                                        v = rt.json().get("vote_average")
+                                        if v and float(v) > 0:
+                                            nota = round(float(v), 1)
+                                except Exception:
+                                    pass
+                            if not nota and tit:
+                                meta = await enriquecer_tmdb_e_imdb(client, tit, cat, tmdb_key)
+                                nota = meta.get("nota_imdb")
+                                if not tid and meta.get("tmdb_id"):
+                                    tid = meta.get("tmdb_id")
+                            cache_local[chave] = nota or 0.0
+
+                        if nota and nota > 0:
+                            patch_body = {"nota_imdb": nota}
+                            if tid and not row.get("tmdb_id"):
+                                patch_body["tmdb_id"] = tid
+                            try:
+                                rp = await client.patch(
+                                    f"{SUPABASE_URL}/rest/v1/catalogo_midia?id=eq.{row['id']}",
+                                    headers=sb_headers(sb_key),
+                                    json=patch_body,
+                                )
+                                if rp.status_code in (200, 204):
+                                    _STATUS_SYNC_NOTAS["atualizados"] += 1
+                            except Exception:
+                                pass
+
+                for i in range(0, len(rows), 50):
+                    await _tb_asyncio.gather(*[_proc_row(rw) for rw in rows[i:i+50]], return_exceptions=True)
+
+                _STATUS_SYNC_NOTAS["mensagem"] = f"Finalizado! {_STATUS_SYNC_NOTAS['atualizados']}/{len(rows)} obras atualizadas com nota real."
+        except Exception as e:
+            _STATUS_SYNC_NOTAS["mensagem"] = f"Erro: {e}"
+        finally:
+            _STATUS_SYNC_NOTAS["rodando"] = False
+
+    background_tasks.add_task(_worker_massa)
+    return {"ok": True, "mensagem": f"Sincronização em massa iniciada para até {limite} obras!"}
