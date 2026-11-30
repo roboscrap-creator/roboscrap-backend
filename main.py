@@ -1271,7 +1271,17 @@ async def tmdb_provider_ids(plataforma: str):
     ids_encontrados = set()
     titulos_encontrados = set()
 
-    async with httpx.AsyncClient(timeout=12.0) as client:
+    async def _fetch(client, url, params):
+        try:
+            r = await client.get(url, params=params)
+            if r.status_code == 200:
+                return r.json().get("results") or []
+        except Exception:
+            pass
+        return []
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        tasks = []
         for media_type in ("movie", "tv"):
             for pg in range(1, 6):
                 params = {
@@ -1287,43 +1297,29 @@ async def tmdb_provider_ids(plataforma: str):
                     params["with_networks"] = cfg["networks"]
                 else:
                     continue
-
-                try:
-                    r = await client.get(f"https://api.themoviedb.org/3/discover/{media_type}", params=params)
-                    if r.status_code == 200:
-                        for item in (r.json().get("results") or []):
-                            tid = item.get("id")
-                            if tid:
-                                ids_encontrados.add(int(tid))
-                            t = (item.get("title") or item.get("name") or "").strip().lower()
-                            if t:
-                                titulos_encontrados.add(t)
-                except Exception:
-                    pass
+                tasks.append(_fetch(client, f"https://api.themoviedb.org/3/discover/{media_type}", params))
 
         if cfg["networks"]:
             for pg in range(1, 5):
-                try:
-                    r = await client.get(
-                        "https://api.themoviedb.org/3/discover/tv",
-                        params={
-                            "api_key": tmdb_key,
-                            "language": "pt-BR",
-                            "with_networks": cfg["networks"],
-                            "sort_by": "popularity.desc",
-                            "page": pg,
-                        },
-                    )
-                    if r.status_code == 200:
-                        for item in (r.json().get("results") or []):
-                            tid = item.get("id")
-                            if tid:
-                                ids_encontrados.add(int(tid))
-                            t = (item.get("name") or "").strip().lower()
-                            if t:
-                                titulos_encontrados.add(t)
-                except Exception:
-                    pass
+                tasks.append(_fetch(client, "https://api.themoviedb.org/3/discover/tv", {
+                    "api_key": tmdb_key,
+                    "language": "pt-BR",
+                    "with_networks": cfg["networks"],
+                    "sort_by": "popularity.desc",
+                    "page": pg,
+                }))
+
+        lotes = await _tb_asyncio.gather(*tasks, return_exceptions=True)
+        for lote in lotes:
+            if not isinstance(lote, list):
+                continue
+            for item in lote:
+                tid = item.get("id")
+                if tid:
+                    ids_encontrados.add(int(tid))
+                t = (item.get("title") or item.get("name") or "").strip().lower()
+                if t:
+                    titulos_encontrados.add(t)
 
     res_ids = list(ids_encontrados)
     res_tits = list(titulos_encontrados)
