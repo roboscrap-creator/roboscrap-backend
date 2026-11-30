@@ -1248,7 +1248,7 @@ PLATAFORMAS_TMDB = {
     "hbo max": {"providers": "1899|384", "networks": "49|3186"},
     "disney+": {"providers": "337", "networks": "2739"},
     "espn": {"providers": "", "networks": "29"},
-    "telecine": {"providers": "227", "networks": ""},
+    "telecine": {"providers": "227|683|307", "networks": ""},
 }
 
 
@@ -1572,3 +1572,43 @@ async def sync_notas_massa(background_tasks: BackgroundTasks, limite: int = 1500
 
     background_tasks.add_task(_worker_massa)
     return {"ok": True, "mensagem": f"Sincronização em massa iniciada para até {limite} obras!"}
+
+
+# ==============================================================================
+# 3. GESTAO AUTOMATICA DE LINKS QUEBRADOS (APP -> ROBOSCRAP -> SUPABASE)
+# ==============================================================================
+class _LinkQuebradoReq(BaseModel):
+    fonte_id: str = ""
+    url_stream: str = ""
+    titulo: str = ""
+    erro: str = ""
+
+@app.post("/catalog/reportar-quebrado")
+async def reportar_link_quebrado(req: _LinkQuebradoReq):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    if not req.fonte_id and not req.url_stream:
+        return {"ok": False, "mensagem": "fonte_id ou url_stream obrigatorio."}
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        filtro = f"id=eq.{urllib.parse.quote(req.fonte_id)}" if req.fonte_id else f"url_stream=eq.{urllib.parse.quote(req.url_stream)}"
+        r = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?{filtro}",
+            headers=sb_headers(sb_key),
+            json={"link_ativo": False},
+        )
+        return {"ok": r.status_code in (200, 204), "desativado": req.titulo or req.fonte_id}
+
+@app.get("/catalog/links-quebrados")
+async def listar_links_quebrados(limite: int = 100):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,titulo,categoria,url_stream,formato,criado_em&link_ativo=eq.false&order=criado_em.desc&limit={limite}",
+            headers=sb_headers(sb_key),
+        )
+        itens = r.json() if r.status_code == 200 else []
+        return {"total": len(itens), "itens": itens}
