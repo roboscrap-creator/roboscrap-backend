@@ -83,7 +83,7 @@ app.add_middleware(
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://kuziampmbltqdqkqyrlb.supabase.co")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
-TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+TMDB_API_KEY = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
 
 INDICE_M3U: List[dict] = []
 
@@ -718,7 +718,7 @@ async def _processar_lote_bg(req: LoteInteligenteReq):
     global _status_lote
     sb_url = (req.supabase_url or os.getenv("SUPABASE_URL", "https://kuziampmbltqdqkqyrlb.supabase.co")).rstrip("/")
     sb_key = req.supabase_key or os.getenv("SUPABASE_SERVICE_KEY", "")
-    tmdb_key = req.tmdb_key or os.getenv("TMDB_KEY", "")
+    tmdb_key = req.tmdb_key or (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not sb_key:
         _status_lote = {"rodando": False, "mensagem": "Erro: SUPABASE_KEY ausente."}
         return
@@ -1153,7 +1153,7 @@ async def aquecer_cdn_lote(req: _AquecerCdnLoteReq, background_tasks: Background
 async def tmdb_details_proxy(media_type: str, tmdb_id: int):
     if media_type not in ("movie", "tv"):
         raise HTTPException(status_code=400, detail="media_type inválido")
-    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not tmdb_key:
         raise HTTPException(status_code=500, detail="TMDB_API_KEY não configurada no servidor")
     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -1172,7 +1172,7 @@ async def tmdb_details_proxy(media_type: str, tmdb_id: int):
 
 @app.get("/tmdb/season/{tmdb_id}/{temporada}", dependencies=[Depends(verificar_app_secret)])
 async def tmdb_season_proxy(tmdb_id: int, temporada: int):
-    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not tmdb_key:
         raise HTTPException(status_code=500, detail="TMDB_API_KEY não configurada no servidor")
     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -1193,7 +1193,7 @@ async def tmdb_trending_proxy():
     if _TRENDING_CACHE["exp"] > agora and (_TRENDING_CACHE["semana"] or _TRENDING_CACHE["mes"]):
         return {"semana": _TRENDING_CACHE["semana"], "mes": _TRENDING_CACHE["mes"], "cache": True}
 
-    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not tmdb_key:
         return {"semana": [], "mes": [], "erro": "TMDB_API_KEY ausente"}
 
@@ -1264,7 +1264,7 @@ async def tmdb_provider_ids(plataforma: str):
     if cached and cached["exp"] > agora:
         return {"tmdb_ids": cached["ids"], "titulos": cached["titulos"], "cache": True}
 
-    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not tmdb_key:
         return {"tmdb_ids": [], "titulos": []}
 
@@ -1335,7 +1335,7 @@ async def tmdb_provider_ids(plataforma: str):
 @app.post("/catalog/sync-notas")
 async def sync_notas_imdb_lote(background_tasks: BackgroundTasks, limite: int = 250):
     sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
-    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not sb_key or not tmdb_key:
         raise HTTPException(status_code=500, detail="Chaves SUPABASE_SERVICE_KEY ou TMDB_API_KEY ausentes.")
 
