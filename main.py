@@ -1913,3 +1913,232 @@ async def sports_jogos_do_dia(forcar: bool = False):
         _SPORTS_CACHE["jogos"] = top
         _SPORTS_CACHE["exp"] = agora + 600
     return {"jogos": top, "epg_lidos": len(epg_canais), "fntv_lidos": len(fntv_lista), "cache": False}
+
+
+# =====================================================================
+# LISTAS M3U FIXAS + MOTOR AUTOMATICO 500 EM 500 + AGENDADOR DIARIO
+# =====================================================================
+import asyncio as _asyncio
+import datetime as _dt
+import re as _re
+
+_sync_em_execucao = set()
+_ultimo_disparo_dia = {}
+
+class ListaFixaReq(BaseModel):
+    nome: str
+    url: str
+    horario_sync: str = "03:00"
+    ativa: bool = True
+
+def _classificar_item_m3u_rapido(titulo: str, grupo: str, url: str) -> str:
+    txt = f"{grupo} {titulo} {url}".lower()
+    if "/series/" in txt or _re.search(r"s\d{1,2}e\d{1,2}|temporada|episodio", txt):
+        return "Série"
+    if "/movie/" in txt or "filme" in txt or "vod" in txt or txt.endswith((".mp4", ".mkv", ".avi")):
+        return "Filme"
+    if "anime" in txt:
+        return "Anime"
+    return "TV ao Vivo"
+
+def _extrair_attr_m3u(linha: str, attr: str) -> str:
+    m = _re.search(rf'{attr}="([^"]*)"', linha, _re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+async def _atualizar_status_lista_fixa(client, lista_id: int, sb_key: str, dados: dict):
+    try:
+        await client.patch(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}",
+            headers=sb_headers(sb_key),
+            json=dados,
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+async def _enviar_lote_500_supabase(client, lote: list, sb_key: str):
+    if not lote:
+        return 0
+    headers = dict(sb_headers(sb_key))
+    headers["Prefer"] = "resolution=ignore-duplicates,return=minimal"
+    res = await client.post(
+        f"{SUPABASE_URL}/rest/v1/catalogo_midia?on_conflict=url_stream",
+        headers=headers,
+        json=lote,
+        timeout=30.0,
+    )
+    if res.status_code in (200, 201, 204):
+        return len(lote)
+    return 0
+
+async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
+    if lista_id in _sync_em_execucao:
+        return
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    if not sb_key:
+        return
+
+    _sync_em_execucao.add(lista_id)
+    total_lido = 0
+    lote = []
+    vistas_na_sessao = set()
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=None) as client:
+        try:
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                "rodando": True,
+                "status_texto": "Conectando na lista M3U...",
+            })
+
+            meta_atual = None
+            async with client.stream("GET", url, headers={"User-Agent": "VLC/3.0.18"}) as resp:
+                resp.raise_for_status()
+                async for linha_raw in resp.aiter_lines():
+                    linha = linha_raw.strip()
+                    if not linha:
+                        continue
+                    if linha.startswith("#EXTINF"):
+                        titulo = linha.split(",", 1)[1].strip() if "," in linha else "Sem título"
+                        grupo = _extrair_attr_m3u(linha, "group-title") or "Geral"
+                        logo = _extrair_attr_m3u(linha, "tvg-logo")
+                        meta_atual = (titulo, grupo, logo)
+                    elif not linha.startswith("#") and (linha.startswith("http://") or linha.startswith("https://")):
+                        if linha in vistas_na_sessao:
+                            meta_atual = None
+                            continue
+                        vistas_na_sessao.add(linha)
+                        titulo, grupo, logo = meta_atual or ("Canal", "Geral", "")
+                        meta_atual = None
+
+                        cat = _classificar_item_m3u_rapido(titulo, grupo, linha)
+                        fmt = "m3u8" if ".m3u8" in linha.lower() else ("mp4" if ".mp4" in linha.lower() else "ts")
+                        lote.append({
+                            "titulo": titulo[:240],
+                            "categoria": cat,
+                            "url_stream": linha,
+                            "formato": fmt,
+                            "capa_url": logo,
+                            "banner_url": "",
+                            "sinopse": "",
+                            "genero": grupo[:100] if grupo else "Geral",
+                            "ano": 2026,
+                            "resolucao": "HD",
+                            "tipo_audio": "Dublado",
+                            "idiomas_audio": "PT-BR",
+                            "aprovado": True,
+                            "link_ativo": True,
+                        })
+                        total_lido += 1
+
+                        if len(lote) >= 500:
+                            await _enviar_lote_500_supabase(client, lote, sb_key)
+                            lote.clear()
+                            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                                "total_lido": total_lido,
+                                "status_texto": f"Importando automático... {total_lido} itens processados",
+                            })
+                            await _asyncio.sleep(0.5)
+
+            if lote:
+                await _enviar_lote_500_supabase(client, lote, sb_key)
+                lote.clear()
+
+            agora_iso = _dt.datetime.utcnow().isoformat() + "Z"
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                "rodando": False,
+                "ultimo_sync": agora_iso,
+                "total_lido": total_lido,
+                "status_texto": f"Concluído ({total_lido} itens verificados sem duplicar)",
+            })
+        except Exception as e:
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                "rodando": False,
+                "total_lido": total_lido,
+                "status_texto": f"Erro após {total_lido} itens: {str(e)[:120]}",
+            })
+        finally:
+            _sync_em_execucao.discard(lista_id)
+
+async def _loop_agendador_listas_fixas():
+    await _asyncio.sleep(15)
+    while True:
+        try:
+            sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+            if sb_key:
+                agora_br = _dt.datetime.utcnow() - _dt.timedelta(hours=3)
+                hhmm = agora_br.strftime("%H:%M")
+                hoje = agora_br.strftime("%Y-%m-%d")
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    res = await client.get(
+                        f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?ativa=eq.true&select=*",
+                        headers=sb_headers(sb_key),
+                    )
+                    if res.status_code == 200:
+                        for item in res.json():
+                            lid = item.get("id")
+                            if item.get("horario_sync") == hhmm and _ultimo_disparo_dia.get(lid) != hoje:
+                                _ultimo_disparo_dia[lid] = hoje
+                                _asyncio.create_task(_motor_sync_lista_fixa(lid, item["url"], item.get("nome", "")))
+        except Exception:
+            pass
+        await _asyncio.sleep(45)
+
+@app.on_event("startup")
+async def _iniciar_agendador_fixas():
+    _asyncio.create_task(_loop_agendador_listas_fixas())
+
+@app.get("/listas-fixas")
+async def listar_listas_fixas():
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.get(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?order=id.asc",
+            headers=sb_headers(sb_key),
+        )
+        return res.json() if res.status_code == 200 else []
+
+@app.post("/listas-fixas")
+async def salvar_lista_fixa(req: ListaFixaReq):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    headers = dict(sb_headers(sb_key))
+    headers["Prefer"] = "resolution=merge-duplicates,return=representation"
+    payload = {
+        "nome": req.nome.strip(),
+        "url": req.url.strip(),
+        "horario_sync": req.horario_sync.strip(),
+        "ativa": req.ativa,
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.post(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?on_conflict=url",
+            headers=headers,
+            json=payload,
+        )
+        if res.status_code not in (200, 201):
+            raise HTTPException(status_code=400, detail=res.text)
+        return res.json()
+
+@app.delete("/listas-fixas/{lista_id}")
+async def remover_lista_fixa(lista_id: int):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        await client.delete(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}",
+            headers=sb_headers(sb_key),
+        )
+    return {"ok": True}
+
+@app.post("/listas-fixas/{lista_id}/sincronizar")
+async def sincronizar_lista_fixa_agora(lista_id: int):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.get(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}&select=*",
+            headers=sb_headers(sb_key),
+        )
+        itens = res.json() if res.status_code == 200 else []
+        if not itens:
+            raise HTTPException(status_code=404, detail="Lista fixa não encontrada")
+        item = itens[0]
+    _asyncio.create_task(_motor_sync_lista_fixa(lista_id, item["url"], item.get("nome", "")))
+    return {"ok": True, "mensagem": "Sincronização automática 500 em 500 iniciada"}
