@@ -2335,3 +2335,365 @@ async def sincronizar_lista_fixa_agora(lista_id: int):
         )
     _asyncio.create_task(_motor_sync_lista_fixa(lista_id, item["url"], item.get("nome", "")))
     return {"ok": True, "mensagem": "Sincronização enriquecida em lotes iniciada"}
+
+
+# ==============================================================================
+# AUDITORIA CONTÍNUA DA MADRUGADA (02:00 - 06:00 BRT) - 500 EM 500 LINKS
+# ==============================================================================
+import os as _aud_os
+import asyncio as _aud_asyncio
+import httpx as _aud_httpx
+from datetime import datetime as _aud_dt, timezone as _aud_tz, timedelta as _aud_td
+from fastapi import Body as _aud_Body
+
+_AUD_BRT = _aud_tz(_aud_td(hours=-3))
+_AUD_LOCK = _aud_asyncio.Lock()
+_AUD_TASK_STARTED = False
+
+def _aud_sb_creds():
+    url = (
+        _aud_os.getenv("SUPABASE_URL")
+        or globals().get("SUPABASE_URL")
+        or "https://kuziampmbltqdqkqyrlb.supabase.co"
+    ).rstrip("/")
+    key = (
+        _aud_os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        or _aud_os.getenv("SUPABASE_SERVICE_KEY")
+        or _aud_os.getenv("SUPABASE_KEY")
+        or globals().get("SUPABASE_SERVICE_KEY")
+        or globals().get("SUPABASE_KEY")
+        or ""
+    ).strip()
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    return url, headers
+
+def _aud_hora_brt():
+    return _aud_dt.now(_AUD_BRT)
+
+def _aud_na_janela(inicio_str: str, fim_str: str) -> bool:
+    agora = _aud_hora_brt().strftime("%H:%M")
+    if inicio_str <= fim_str:
+        return inicio_str <= agora < fim_str
+    return agora >= inicio_str or agora < fim_str
+
+async def _aud_ler_estado(client: _aud_httpx.AsyncClient, sb_url: str, headers: dict) -> dict:
+    padrao = {
+        "id": "principal",
+        "habilitada": True,
+        "janela_inicio": "02:00",
+        "janela_fim": "06:00",
+        "tamanho_lote": 500,
+        "status": "aguardando_janela",
+        "em_execucao": False,
+        "total_verificados": 0,
+        "total_ativos": 0,
+        "total_quebrados": 0,
+        "lotes_executados": 0,
+        "ultimo_lote_em": None,
+        "ultimo_erro": "",
+    }
+    try:
+        r = await client.get(
+            f"{sb_url}/rest/v1/auditoria_estado?id=eq.principal&limit=1",
+            headers=headers,
+            timeout=15,
+        )
+        if r.status_code == 200 and r.json():
+            padrao.update(r.json()[0])
+    except Exception as e:
+        padrao["ultimo_erro"] = str(e)[:200]
+    return padrao
+
+async def _aud_salvar_estado(client: _aud_httpx.AsyncClient, sb_url: str, headers: dict, patch: dict):
+    patch["atualizado_em"] = _aud_dt.now(_aud_tz.utc).isoformat()
+    try:
+        await client.patch(
+            f"{sb_url}/rest/v1/auditoria_estado?id=eq.principal",
+            headers={**headers, "Prefer": "return=minimal"},
+            json=patch,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+async def _aud_testar_url(client: _aud_httpx.AsyncClient, url: str) -> tuple:
+    u = (url or "").strip()
+    if not u:
+        return False, "vazia"
+    if u.lower().startswith("magnet:"):
+        return True, "magnet"
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Accept": "*/*",
+    }
+    try:
+        r = await client.head(u, headers=req_headers, timeout=6.0, follow_redirects=True)
+        if 200 <= r.status_code < 400:
+            return True, f"HEAD {r.status_code}"
+        if r.status_code in (404, 410):
+            return False, f"HTTP {r.status_code}"
+    except Exception:
+        pass
+    try:
+        async with client.stream(
+            "GET",
+            u,
+            headers={**req_headers, "Range": "bytes=0-1"},
+            timeout=7.0,
+            follow_redirects=True,
+        ) as r:
+            if 200 <= r.status_code < 400 or r.status_code == 416:
+                return True, f"GET {r.status_code}"
+            if r.status_code in (404, 410):
+                return False, f"HTTP {r.status_code}"
+            return False, f"GET {r.status_code}"
+    except Exception as e:
+        return False, type(e).__name__
+
+async def _aud_refresh_view(client: _aud_httpx.AsyncClient, sb_url: str, headers: dict):
+    try:
+        await client.post(
+            f"{sb_url}/rest/v1/rpc/refresh_catalogo_agrupado_view",
+            headers=headers,
+            json={},
+            timeout=125,
+        )
+    except Exception:
+        pass
+
+async def _aud_executar_um_lote(origem: str = "madrugada") -> dict:
+    if _AUD_LOCK.locked():
+        return {"ok": False, "mensagem": "Já existe um lote de auditoria em execução."}
+    async with _AUD_LOCK:
+        sb_url, headers = _aud_sb_creds()
+        async with _aud_httpx.AsyncClient(verify=False) as client:
+            estado = await _aud_ler_estado(client, sb_url, headers)
+            limite = max(50, min(int(estado.get("tamanho_lote") or 500), 500))
+            await _aud_salvar_estado(
+                client,
+                sb_url,
+                headers,
+                {"em_execucao": True, "status": f"auditando ({origem})", "ultimo_erro": ""},
+            )
+            try:
+                r = await client.get(
+                    f"{sb_url}/rest/v1/catalogo_midia"
+                    f"?select=id,url_stream,falhas_auditoria"
+                    f"&aprovado=eq.true&link_ativo=eq.true"
+                    f"&order=ultima_verificacao.asc.nullsfirst,id.asc"
+                    f"&limit={limite}",
+                    headers=headers,
+                    timeout=30,
+                )
+                if r.status_code not in (200, 206):
+                    raise RuntimeError(f"Erro ao buscar fila: HTTP {r.status_code} {r.text[:160]}")
+                itens = r.json() or []
+                if not itens:
+                    await _aud_salvar_estado(
+                        client,
+                        sb_url,
+                        headers,
+                        {"em_execucao": False, "status": "fila_vazia"},
+                    )
+                    return {"ok": True, "verificados": 0, "ativos": 0, "quebrados": 0}
+
+                sem = _aud_asyncio.Semaphore(15)
+                agora_iso = _aud_dt.now(_aud_tz.utc).isoformat()
+                ativos_lote = 0
+                quebrados_lote = 0
+
+                async def _processar(item: dict):
+                    nonlocal ativos_lote, quebrados_lote
+                    midia_id = item["id"]
+                    falhas_ant = int(item.get("falhas_auditoria") or 0)
+                    async with sem:
+                        ok, motivo = await _aud_testar_url(client, item.get("url_stream", ""))
+                    if ok:
+                        ativos_lote += 1
+                        payload = {
+                            "ultima_verificacao": agora_iso,
+                            "falhas_auditoria": 0,
+                            "link_ativo": True,
+                        }
+                    else:
+                        novas_falhas = falhas_ant + 1
+                        definitivo = ("404" in motivo) or ("410" in motivo) or (novas_falhas >= 2)
+                        if definitivo:
+                            quebrados_lote += 1
+                        payload = {
+                            "ultima_verificacao": agora_iso,
+                            "falhas_auditoria": novas_falhas,
+                            "link_ativo": not definitivo,
+                        }
+                    try:
+                        await client.patch(
+                            f"{sb_url}/rest/v1/catalogo_midia?id=eq.{midia_id}",
+                            headers={**headers, "Prefer": "return=minimal"},
+                            json=payload,
+                            timeout=15,
+                        )
+                    except Exception:
+                        pass
+
+                await _aud_asyncio.gather(*[_processar(it) for it in itens])
+
+                novo_total_verif = int(estado.get("total_verificados") or 0) + len(itens)
+                novo_total_ativos = int(estado.get("total_ativos") or 0) + ativos_lote
+                novo_total_quebrados = int(estado.get("total_quebrados") or 0) + quebrados_lote
+                novos_lotes = int(estado.get("lotes_executados") or 0) + 1
+
+                if quebrados_lote > 0:
+                    await _aud_refresh_view(client, sb_url, headers)
+
+                await _aud_salvar_estado(
+                    client,
+                    sb_url,
+                    headers,
+                    {
+                        "em_execucao": False,
+                        "status": "aguardando_proximo_lote" if origem == "madrugada" else "concluido",
+                        "total_verificados": novo_total_verif,
+                        "total_ativos": novo_total_ativos,
+                        "total_quebrados": novo_total_quebrados,
+                        "lotes_executados": novos_lotes,
+                        "ultimo_lote_em": agora_iso,
+                        "ultimo_erro": "",
+                    },
+                )
+                return {
+                    "ok": True,
+                    "verificados": len(itens),
+                    "ativos": ativos_lote,
+                    "quebrados": quebrados_lote,
+                }
+            except Exception as e:
+                await _aud_salvar_estado(
+                    client,
+                    sb_url,
+                    headers,
+                    {"em_execucao": False, "status": "erro", "ultimo_erro": str(e)[:250]},
+                )
+                return {"ok": False, "erro": str(e)}
+
+async def _aud_loop_madrugada():
+    await _aud_asyncio.sleep(10)
+    while True:
+        try:
+            sb_url, headers = _aud_sb_creds()
+            async with _aud_httpx.AsyncClient(verify=False) as client:
+                estado = await _aud_ler_estado(client, sb_url, headers)
+            habilitada = bool(estado.get("habilitada", True))
+            ini = str(estado.get("janela_inicio") or "02:00")
+            fim = str(estado.get("janela_fim") or "06:00")
+            if habilitada and _aud_na_janela(ini, fim):
+                await _aud_executar_um_lote(origem="madrugada")
+                await _aud_asyncio.sleep(15)
+            else:
+                await _aud_asyncio.sleep(60)
+        except Exception:
+            await _aud_asyncio.sleep(60)
+
+@app.on_event("startup")
+async def _aud_startup_worker():
+    global _AUD_TASK_STARTED
+    if not _AUD_TASK_STARTED:
+        _AUD_TASK_STARTED = True
+        _aud_asyncio.create_task(_aud_loop_madrugada())
+
+@app.get("/auditoria/status")
+async def auditoria_status():
+    sb_url, headers = _aud_sb_creds()
+    async with _aud_httpx.AsyncClient(verify=False) as client:
+        estado = await _aud_ler_estado(client, sb_url, headers)
+    agora_brt = _aud_hora_brt().strftime("%H:%M")
+    ini = str(estado.get("janela_inicio") or "02:00")
+    fim = str(estado.get("janela_fim") or "06:00")
+    return {
+        **estado,
+        "hora_brasilia": agora_brt,
+        "dentro_da_janela": _aud_na_janela(ini, fim),
+        "rodando_agora": _AUD_LOCK.locked(),
+    }
+
+@app.post("/auditoria/rodar-lote")
+async def auditoria_rodar_lote():
+    if _AUD_LOCK.locked():
+        return {"ok": False, "mensagem": "Auditoria já está rodando um lote."}
+    _aud_asyncio.create_task(_aud_executar_um_lote(origem="manual"))
+    return {"ok": True, "mensagem": "Lote de 500 links iniciado em segundo plano."}
+
+@app.get("/auditoria/tick")
+async def auditoria_tick():
+    sb_url, headers = _aud_sb_creds()
+    async with _aud_httpx.AsyncClient(verify=False) as client:
+        estado = await _aud_ler_estado(client, sb_url, headers)
+    ini = str(estado.get("janela_inicio") or "02:00")
+    fim = str(estado.get("janela_fim") or "06:00")
+    if estado.get("habilitada", True) and _aud_na_janela(ini, fim) and not _AUD_LOCK.locked():
+        _aud_asyncio.create_task(_aud_executar_um_lote(origem="madrugada"))
+        return {"ok": True, "acao": "lote_iniciado", "hora_brasilia": _aud_hora_brt().strftime("%H:%M")}
+    return {"ok": True, "acao": "aguardando", "hora_brasilia": _aud_hora_brt().strftime("%H:%M")}
+
+@app.post("/auditoria/config")
+async def auditoria_config(dados: dict = _aud_Body(...)):
+    sb_url, headers = _aud_sb_creds()
+    permitidos = {}
+    for k in ("habilitada", "janela_inicio", "janela_fim", "tamanho_lote"):
+        if k in dados:
+            permitidos[k] = dados[k]
+    async with _aud_httpx.AsyncClient(verify=False) as client:
+        await _aud_salvar_estado(client, sb_url, headers, permitidos)
+        estado = await _aud_ler_estado(client, sb_url, headers)
+    return {"ok": True, "estado": estado}
+
+@app.get("/auditoria/quebrados")
+async def auditoria_quebrados(limit: int = 100):
+    sb_url, headers = _aud_sb_creds()
+    lim = max(1, min(limit, 200))
+    async with _aud_httpx.AsyncClient(verify=False) as client:
+        r = await client.get(
+            f"{sb_url}/rest/v1/catalogo_midia"
+            f"?select=id,titulo,categoria,url_stream,falhas_auditoria,ultima_verificacao"
+            f"&link_ativo=eq.false"
+            f"&order=ultima_verificacao.desc.nullslast"
+            f"&limit={lim}",
+            headers=headers,
+            timeout=20,
+        )
+        if r.status_code in (200, 206):
+            return {"ok": True, "itens": r.json()}
+        return {"ok": False, "itens": [], "erro": r.text[:200]}
+
+@app.post("/auditoria/reativar/{midia_id}")
+async def auditoria_reativar(midia_id: str):
+    sb_url, headers = _aud_sb_creds()
+    async with _aud_httpx.AsyncClient(verify=False) as client:
+        r = await client.patch(
+            f"{sb_url}/rest/v1/catalogo_midia?id=eq.{midia_id}",
+            headers={**headers, "Prefer": "return=minimal"},
+            json={"link_ativo": True, "falhas_auditoria": 0},
+            timeout=15,
+        )
+    return {"ok": r.status_code in (200, 204)}
+
+@app.delete("/auditoria/item/{midia_id}")
+async def auditoria_excluir(midia_id: str):
+    sb_url, headers = _aud_sb_creds()
+    async with _aud_httpx.AsyncClient(verify=False) as client:
+        r = await client.delete(
+            f"{sb_url}/rest/v1/catalogo_midia?id=eq.{midia_id}",
+            headers={**headers, "Prefer": "return=minimal"},
+            timeout=15,
+        )
+    return {"ok": r.status_code in (200, 204)}
+
+@app.post("/auditoria/refresh-view")
+async def auditoria_refresh_view_endpoint():
+    sb_url, headers = _aud_sb_creds()
+    async with _aud_httpx.AsyncClient(verify=False) as client:
+        await _aud_refresh_view(client, sb_url, headers)
+    return {"ok": True, "mensagem": "catalogo_agrupado_view atualizada."}
