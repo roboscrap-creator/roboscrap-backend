@@ -1991,53 +1991,80 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
             })
 
             meta_atual = None
-            async with client.stream("GET", url, headers={"User-Agent": "VLC/3.0.18"}) as resp:
-                resp.raise_for_status()
-                async for linha_raw in resp.aiter_lines():
-                    linha = linha_raw.strip()
-                    if not linha:
-                        continue
-                    if linha.startswith("#EXTINF"):
-                        titulo = linha.split(",", 1)[1].strip() if "," in linha else "Sem título"
-                        grupo = _extrair_attr_m3u(linha, "group-title") or "Geral"
-                        logo = _extrair_attr_m3u(linha, "tvg-logo")
-                        meta_atual = (titulo, grupo, logo)
-                    elif not linha.startswith("#") and (linha.startswith("http://") or linha.startswith("https://")):
-                        if linha in vistas_na_sessao:
-                            meta_atual = None
-                            continue
-                        vistas_na_sessao.add(linha)
-                        titulo, grupo, logo = meta_atual or ("Canal", "Geral", "")
-                        meta_atual = None
+            tentativas_headers = [
+                {"User-Agent": "IPTVSmartersPlayer", "Accept": "*/*"},
+                {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "Accept": "*/*", "Accept-Language": "pt-BR,pt;q=0.9"},
+                {"User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; TV Box)", "Accept": "*/*"},
+            ]
+            urls_teste = [url]
+            if url.lower().startswith("https://"):
+                urls_teste.append("http://" + url[8:])
 
-                        cat = _classificar_item_m3u_rapido(titulo, grupo, linha)
-                        fmt = "m3u8" if ".m3u8" in linha.lower() else ("mp4" if ".mp4" in linha.lower() else "ts")
-                        lote.append({
-                            "titulo": titulo[:240],
-                            "categoria": cat,
-                            "url_stream": linha,
-                            "formato": fmt,
-                            "capa_url": logo,
-                            "banner_url": "",
-                            "sinopse": "",
-                            "genero": grupo[:100] if grupo else "Geral",
-                            "ano": 2026,
-                            "resolucao": "HD",
-                            "tipo_audio": "Dublado",
-                            "idiomas_audio": "PT-BR",
-                            "aprovado": True,
-                            "link_ativo": True,
-                        })
-                        total_lido += 1
+            conectou = False
+            ultimo_erro = None
+            for u_try in urls_teste:
+                for h_try in tentativas_headers:
+                    try:
+                        async with client.stream("GET", u_try, headers=h_try) as resp:
+                            if resp.status_code == 403:
+                                ultimo_erro = f"403 Forbidden ({h_try['User-Agent']})"
+                                continue
+                            resp.raise_for_status()
+                            conectou = True
+                            async for linha_raw in resp.aiter_lines():
+                                linha = linha_raw.strip()
+                                if not linha:
+                                    continue
+                                if linha.startswith("#EXTINF"):
+                                    titulo = linha.split(",", 1)[1].strip() if "," in linha else "Sem título"
+                                    grupo = _extrair_attr_m3u(linha, "group-title") or "Geral"
+                                    logo = _extrair_attr_m3u(linha, "tvg-logo")
+                                    meta_atual = (titulo, grupo, logo)
+                                elif not linha.startswith("#") and (linha.startswith("http://") or linha.startswith("https://")):
+                                    if linha in vistas_na_sessao:
+                                        meta_atual = None
+                                        continue
+                                    vistas_na_sessao.add(linha)
+                                    titulo, grupo, logo = meta_atual or ("Canal", "Geral", "")
+                                    meta_atual = None
 
-                        if len(lote) >= 500:
-                            await _enviar_lote_500_supabase(client, lote, sb_key)
-                            lote.clear()
-                            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
-                                "total_lido": total_lido,
-                                "status_texto": f"Importando automático... {total_lido} itens processados",
-                            })
-                            await _asyncio.sleep(0.5)
+                                    cat = _classificar_item_m3u_rapido(titulo, grupo, linha)
+                                    fmt = "m3u8" if ".m3u8" in linha.lower() else ("mp4" if ".mp4" in linha.lower() else "ts")
+                                    lote.append({
+                                        "titulo": titulo[:240],
+                                        "categoria": cat,
+                                        "url_stream": linha,
+                                        "formato": fmt,
+                                        "capa_url": logo,
+                                        "banner_url": "",
+                                        "sinopse": "",
+                                        "genero": grupo[:100] if grupo else "Geral",
+                                        "ano": 2026,
+                                        "resolucao": "HD",
+                                        "tipo_audio": "Dublado",
+                                        "idiomas_audio": "PT-BR",
+                                        "aprovado": True,
+                                        "link_ativo": True,
+                                    })
+                                    total_lido += 1
+
+                                    if len(lote) >= 500:
+                                        await _enviar_lote_500_supabase(client, lote, sb_key)
+                                        lote.clear()
+                                        await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                                            "total_lido": total_lido,
+                                            "status_texto": f"Importando automático... {total_lido} itens processados",
+                                        })
+                                        await _asyncio.sleep(0.5)
+                        if conectou:
+                            break
+                    except Exception as ex:
+                        ultimo_erro = str(ex)
+                if conectou:
+                    break
+
+            if not conectou:
+                raise RuntimeError(ultimo_erro or "403 Forbidden em todas as tentativas")
 
             if lote:
                 await _enviar_lote_500_supabase(client, lote, sb_key)
