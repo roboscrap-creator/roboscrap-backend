@@ -2042,7 +2042,7 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
                                         "ano": 2026,
                                         "resolucao": "HD",
                                         "tipo_audio": "Dublado",
-                                        "idiomas_audio": "PT-BR",
+                                        "idiomas_audio": ["PT-BR"],
                                         "aprovado": True,
                                         "link_ativo": True,
                                     })
@@ -2167,5 +2167,10 @@ async def sincronizar_lista_fixa_agora(lista_id: int):
         if not itens:
             raise HTTPException(status_code=404, detail="Lista fixa não encontrada")
         item = itens[0]
-    _asyncio.create_task(_motor_sync_lista_fixa(lista_id, item["url"], item.get("nome", "")))
+    async with httpx.AsyncClient(timeout=15.0) as _c:
+        await _c.patch(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}",
+            headers=sb_headers(sb_key),
+            json={"rodando": True, "status_texto": "Na fila do worker (500 em 500)..."},
+        )
     return {"ok": True, "mensagem": "Sincronização automática 500 em 500 iniciada"}
