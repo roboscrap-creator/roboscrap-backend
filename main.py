@@ -2032,13 +2032,14 @@ async def _atualizar_status_lista_fixa(client, lista_id: int, sb_key: str, dados
     except Exception:
         pass
 
+# [BLINDADO - REFRESH VIEW AGRUPADA] Usar RPC oficial refresh_catalogo_agrupado_view sem parametros.
 async def _refresh_view_agrupada(client, sb_key: str):
     try:
         await client.post(
-            f"{SUPABASE_URL}/rest/v1/rpc/exec_sql",
+            f"{SUPABASE_URL}/rest/v1/rpc/refresh_catalogo_agrupado_view",
             headers=sb_headers(sb_key),
-            json={"sql": "REFRESH MATERIALIZED VIEW public.catalogo_agrupado_view;"},
-            timeout=30.0,
+            json={},
+            timeout=120.0,
         )
     except Exception:
         pass
