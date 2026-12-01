@@ -461,6 +461,8 @@ class LoteInteligenteReq(BaseModel):
 
 
 @app.get("/")
+async def root_status():
+    return {"ok": True, "service": "RoboScrap Backend"}
 
 def parse_m3u_or_text_content(conteudo: str) -> list:
     linhas = [l.strip() for l in conteudo.splitlines() if l.strip()]
@@ -1915,6 +1917,31 @@ async def sports_jogos_do_dia(forcar: bool = False):
     return {"jogos": top, "epg_lidos": len(epg_canais), "fntv_lidos": len(fntv_lista), "cache": False}
 
 
+_SEM_ENRIQUECER = _tb_asyncio.Semaphore(4)
+_COLUNAS_MIDIA_CACHE: set[str] | None = None
+
+async def _obter_colunas_midia(client: httpx.AsyncClient, sb_url: str, sb_key: str) -> set[str]:
+    global _COLUNAS_MIDIA_CACHE
+    if _COLUNAS_MIDIA_CACHE:
+        return _COLUNAS_MIDIA_CACHE
+    try:
+        r = await client.get(
+            f"{sb_url}/rest/v1/catalogo_midia?select=*&limit=1",
+            headers=sb_headers(sb_key),
+            timeout=10.0,
+        )
+        if r.status_code == 200 and isinstance(r.json(), list) and r.json():
+            _COLUNAS_MIDIA_CACHE = set(r.json()[0].keys())
+            return _COLUNAS_MIDIA_CACHE
+    except Exception:
+        pass
+    return {
+        "titulo", "serie_nome", "tmdb_id", "nota_imdb", "categoria",
+        "temporada", "episodio", "url_stream", "formato", "capa_url",
+        "banner_url", "sinopse", "genero", "ano", "resolucao",
+        "tipo_audio", "idiomas_audio", "aprovado", "link_ativo",
+    }
+
 # =====================================================================
 # LISTAS M3U FIXAS + ENRIQUECIMENTO COMPLETO + LOTES + AGENDADOR DIARIO
 # =====================================================================
@@ -2026,7 +2053,7 @@ async def _enviar_lote_supabase(client, lote: list, sb_key: str):
             res = await client.post(
                 f"{SUPABASE_URL}/rest/v1/catalogo_midia?on_conflict=url_stream",
                 headers=headers,
-                json=lote,
+                json=[{k: v for k, v in row.items() if k in await _obter_colunas_midia(client, SUPABASE_URL, sb_key)} for row in lote],
                 timeout=30.0,
             )
             if res.status_code in (200, 201, 204):
@@ -2056,7 +2083,8 @@ async def _montar_item_enriquecido(client: httpx.AsyncClient, titulo: str, grupo
         if chave_meta in _CACHE_META_FIXAS:
             meta = _CACHE_META_FIXAS[chave_meta]
         else:
-            meta = await enriquecer_tmdb_e_imdb(client, titulo_base, cat, tmdb_key)
+            async with _SEM_ENRIQUECER:
+                meta = await enriquecer_tmdb_e_imdb(client, titulo_base, cat, tmdb_key)
             if len(_CACHE_META_FIXAS) < 4000:
                 _CACHE_META_FIXAS[chave_meta] = meta
             await _asyncio.sleep(0.08)
