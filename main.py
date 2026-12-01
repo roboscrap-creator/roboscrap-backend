@@ -41,7 +41,7 @@ def detect_stream_format(url: str) -> str:
     if u.startswith("magnet:?"):
         return "MAGNET"
     for ext in ("m3u8", "ts", "mpd", "m3u", "mp4", "mkv", "avi"):
-        if re.search(rf'\.{ext}(?:\?|$|#|&)', u):
+        if re.search(f'\.{ext}(?:\?|$|#|&)', u):
             return ext.upper()
     if "output=ts" in u:
         return "TS"
@@ -1916,7 +1916,7 @@ async def sports_jogos_do_dia(forcar: bool = False):
 
 
 # =====================================================================
-# LISTAS M3U FIXAS + MOTOR AUTOMATICO 500 EM 500 + AGENDADOR DIARIO
+# LISTAS M3U FIXAS + ENRIQUECIMENTO COMPLETO + LOTES + AGENDADOR DIARIO
 # =====================================================================
 import asyncio as _asyncio
 import datetime as _dt
@@ -1924,6 +1924,52 @@ import re as _re
 
 _sync_em_execucao = set()
 _ultimo_disparo_dia = {}
+_CACHE_META_FIXAS: dict[str, dict] = {}
+
+_PLATAFORMAS_REGEX = _re.compile(
+    r"^(NETFLIX|HBO|HBO MAX|MAX|AMAZON|PRIME VIDEO|AMAZON PRIME VIDEO|DISNEY|DISNEY\+|GLOBO|GLOBO PLAY|GLOBOPLAY|PARAMOUNT|PARAMOUNT\+|APPLE TV|APPLE TV\+|STAR\+|SERIES VARIADAS|FILMES VARIADOS|LANCAMENTOS|LANÇAMENTOS)$",
+    _re.IGNORECASE,
+)
+
+def _normalizar_url_stream(u: str) -> str:
+    s = (u or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("magnet:?"):
+        m = _re.search(r"btih:([a-zA-Z0-9]+)", s, _re.I)
+        return f"magnet:?xt=urn:btih:{m.group(1).lower()}" if m else s.lower()
+    parsed = urlparse(s)
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").lower()
+    port = f":{parsed.port}" if parsed.port and not ((scheme == "http" and parsed.port == 80) or (scheme == "https" and parsed.port == 443)) else ""
+    path = _re.sub(r"/+", "/", parsed.path or "")
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{host}{port}{path}{query}"
+
+def _extrair_serie_ep_m3u(titulo: str) -> tuple[str, int | None, int | None]:
+    t = (titulo or "").strip()
+    temp_num = None
+    ep_num = None
+    m_se = _re.search(r"(?:S|T)\s*(\d{1,2})\s*[\|\-:\.\s]*E(?:P)?\s*(\d{1,3})|(\d{1,2})\s*[xX]\s*(\d{1,3})", t, _re.I)
+    if m_se:
+        temp_num = int(m_se.group(1) or m_se.group(3))
+        ep_num = int(m_se.group(2) or m_se.group(4))
+    else:
+        m_ep = _re.search(r"\bEP(?:IS[OÓ]DIO)?\s*(\d{1,3})\b", t, _re.I)
+        if m_ep:
+            ep_num = int(m_ep.group(1))
+            m_temp = _re.search(r"\b(?:T|TEMPORADA)\s*(\d{1,2})\b", t, _re.I)
+            temp_num = int(m_temp.group(1)) if m_temp else 1
+
+    base = _re.sub(
+        r"[\|\-\[\(]?\s*((S|T)\s*\d{1,2}\s*[\|\-:\.\s]*E(P)?\s*\d{1,3}|\d{1,2}\s*[xX]\s*\d{1,3}|TEMPORADA\s*\d{1,2}|EP(IS[OÓ]DIO)?\s*\d{1,3}).*$",
+        "",
+        t,
+        flags=_re.I,
+    )
+    base = _re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", base)
+    base = _re.sub(r"\s+", " ", base).strip(" -_|:")
+    return (base or t or "Sem Título"), temp_num, ep_num
 
 class ListaFixaReq(BaseModel):
     nome: str
@@ -1933,16 +1979,19 @@ class ListaFixaReq(BaseModel):
 
 def _classificar_item_m3u_rapido(titulo: str, grupo: str, url: str) -> str:
     txt = f"{grupo} {titulo} {url}".lower()
-    if "/series/" in txt or _re.search(r"s\d{1,2}e\d{1,2}|temporada|episodio", txt):
-        return "Série"
-    if "/movie/" in txt or "filme" in txt or "vod" in txt or txt.endswith((".mp4", ".mkv", ".avi")):
-        return "Filme"
+    if _re.search(r"\b(ufc|mma|boxe|futebol|brasileirao|brasileirão|libertadores|champions|nba|nfl|f1|formula 1|esporte|esportes)\b", txt):
+        if "/series/" not in txt and "/movie/" not in txt:
+            return "Esportes"
+    if "/series/" in txt or _re.search(r"s\d{1,2}e\d{1,2}|\d{1,2}x\d{1,2}|temporada|episodio|episódio", txt):
+        return "Anime" if "anime" in txt else "Série"
     if "anime" in txt:
         return "Anime"
+    if "/movie/" in txt or "filme" in txt or "vod" in txt or txt.endswith((".mp4", ".mkv", ".avi")):
+        return "Filme"
     return "TV ao Vivo"
 
 def _extrair_attr_m3u(linha: str, attr: str) -> str:
-    m = _re.search(rf'{attr}="([^"]*)"', linha, _re.IGNORECASE)
+    m = _re.search(f'{attr}="([^"]*)"', linha, _re.IGNORECASE)
     return m.group(1).strip() if m else ""
 
 async def _atualizar_status_lista_fixa(client, lista_id: int, sb_key: str, dados: dict):
@@ -1956,30 +2005,113 @@ async def _atualizar_status_lista_fixa(client, lista_id: int, sb_key: str, dados
     except Exception:
         pass
 
-async def _enviar_lote_500_supabase(client, lote: list, sb_key: str):
+async def _refresh_view_agrupada(client, sb_key: str):
+    try:
+        await client.post(
+            f"{SUPABASE_URL}/rest/v1/rpc/exec_sql",
+            headers=sb_headers(sb_key),
+            json={"sql": "REFRESH MATERIALIZED VIEW public.catalogo_agrupado_view;"},
+            timeout=30.0,
+        )
+    except Exception:
+        pass
+
+async def _enviar_lote_supabase(client, lote: list, sb_key: str):
     if not lote:
         return 0
     headers = dict(sb_headers(sb_key))
     headers["Prefer"] = "resolution=ignore-duplicates,return=minimal"
-    res = await client.post(
-        f"{SUPABASE_URL}/rest/v1/catalogo_midia?on_conflict=url_stream",
-        headers=headers,
-        json=lote,
-        timeout=30.0,
-    )
-    if res.status_code in (200, 201, 204):
-        return len(lote)
+    for tentativa in range(3):
+        try:
+            res = await client.post(
+                f"{SUPABASE_URL}/rest/v1/catalogo_midia?on_conflict=url_stream",
+                headers=headers,
+                json=lote,
+                timeout=30.0,
+            )
+            if res.status_code in (200, 201, 204):
+                return len(lote)
+            if res.status_code in (429, 500, 502, 503, 504):
+                await _asyncio.sleep(1.0 * (tentativa + 1))
+                continue
+            return 0
+        except Exception:
+            await _asyncio.sleep(1.0 * (tentativa + 1))
     return 0
+
+async def _montar_item_enriquecido(client: httpx.AsyncClient, titulo: str, grupo: str, logo: str, url_norm: str, tmdb_key: str) -> dict:
+    cat = _classificar_item_m3u_rapido(titulo, grupo, url_norm)
+    fmt = "torrent" if url_norm.startswith("magnet:?") else ("m3u8" if ".m3u8" in url_norm.lower() else ("mkv" if ".mkv" in url_norm.lower() else ("mp4" if ".mp4" in url_norm.lower() else "ts")))
+    titulo_base, temp_num, ep_num = _extrair_serie_ep_m3u(titulo)
+    if (temp_num is not None or ep_num is not None) and cat == "Filme":
+        cat = "Série"
+
+    grupo_limpo = (grupo or "").strip()
+    eh_plat = bool(_PLATAFORMAS_REGEX.match(grupo_limpo))
+    genero_inicial = "" if (eh_plat or not grupo_limpo or grupo_limpo.lower() == "geral") else grupo_limpo[:100]
+
+    meta = {}
+    if cat not in ("TV ao Vivo", "TV Ao Vivo", "Esportes") and tmdb_key:
+        chave_meta = f"{cat}:{titulo_base.lower()}"
+        if chave_meta in _CACHE_META_FIXAS:
+            meta = _CACHE_META_FIXAS[chave_meta]
+        else:
+            meta = await enriquecer_tmdb_e_imdb(client, titulo_base, cat, tmdb_key)
+            if len(_CACHE_META_FIXAS) < 4000:
+                _CACHE_META_FIXAS[chave_meta] = meta
+            await _asyncio.sleep(0.08)
+
+    if cat not in ("TV ao Vivo", "TV Ao Vivo", "Esportes"):
+        if meta.get("media_type") == "tv" and cat != "Anime":
+            cat = "Série"
+        elif meta.get("media_type") == "movie" and cat not in ("Série", "Anime"):
+            cat = "Filme"
+
+    titulo_obra = (meta.get("titulo") or titulo_base or titulo)[:240]
+    if cat in ("Série", "Anime") and (temp_num or ep_num):
+        s_str = f"S{temp_num:02d}" if temp_num else ""
+        e_str = f"E{ep_num:02d}" if ep_num else ""
+        titulo_final = f"{titulo_obra} {s_str}{e_str}".strip()[:240]
+    else:
+        titulo_final = titulo_obra
+
+    genero_final = (meta.get("genero") or genero_inicial or ("Canal de TV" if cat in ("TV ao Vivo", "TV Ao Vivo") else ("Esportes" if cat == "Esportes" else "Geral")))[:100]
+    ano_raw = meta.get("ano")
+    ano_final = int(ano_raw) if ano_raw and str(ano_raw).isdigit() else 2026
+
+    return {
+        "titulo": titulo_final,
+        "serie_nome": titulo_obra if cat in ("Série", "Anime") else None,
+        "tmdb_id": meta.get("tmdb_id"),
+        "nota_imdb": meta.get("nota_imdb"),
+        "categoria": cat,
+        "temporada": temp_num,
+        "episodio": ep_num,
+        "url_stream": url_norm,
+        "formato": fmt,
+        "capa_url": meta.get("capa_url") or logo or "",
+        "banner_url": meta.get("banner_url") or "",
+        "sinopse": meta.get("sinopse") or "",
+        "genero": genero_final,
+        "ano": ano_final,
+        "resolucao": "HD",
+        "tipo_audio": "Dublado",
+        "idiomas_audio": ["PT-BR"],
+        "aprovado": True,
+        "link_ativo": True,
+    }
 
 async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
     if lista_id in _sync_em_execucao:
         return
     sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or TMDB_API_KEY or "").strip()
     if not sb_key:
         return
 
     _sync_em_execucao.add(lista_id)
     total_lido = 0
+    total_salvo = 0
     lote = []
     vistas_na_sessao = set()
 
@@ -1987,7 +2119,7 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
         try:
             await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
                 "rodando": True,
-                "status_texto": "Conectando na lista M3U...",
+                "status_texto": "Conectando na lista M3U e preparando enriquecimento...",
             })
 
             meta_atual = None
@@ -2020,42 +2152,35 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
                                     grupo = _extrair_attr_m3u(linha, "group-title") or "Geral"
                                     logo = _extrair_attr_m3u(linha, "tvg-logo")
                                     meta_atual = (titulo, grupo, logo)
-                                elif not linha.startswith("#") and (linha.startswith("http://") or linha.startswith("https://")):
-                                    if linha in vistas_na_sessao:
+                                elif not linha.startswith("#") and (linha.startswith("http://") or linha.startswith("https://") or linha.lower().startswith("magnet:?")):
+                                    url_norm = _normalizar_url_stream(linha)
+                                    if not url_norm or url_morta(url_norm):
                                         meta_atual = None
                                         continue
-                                    vistas_na_sessao.add(linha)
+                                    # Link exatamente igual: ignora e passa para o proximo
+                                    if url_norm in vistas_na_sessao:
+                                        meta_atual = None
+                                        continue
+                                    vistas_na_sessao.add(url_norm)
+
                                     titulo, grupo, logo = meta_atual or ("Canal", "Geral", "")
                                     meta_atual = None
+                                    if eh_conteudo_adulto(titulo, grupo, url_norm):
+                                        continue
 
-                                    cat = _classificar_item_m3u_rapido(titulo, grupo, linha)
-                                    fmt = "m3u8" if ".m3u8" in linha.lower() else ("mp4" if ".mp4" in linha.lower() else "ts")
-                                    lote.append({
-                                        "titulo": titulo[:240],
-                                        "categoria": cat,
-                                        "url_stream": linha,
-                                        "formato": fmt,
-                                        "capa_url": logo,
-                                        "banner_url": "",
-                                        "sinopse": "",
-                                        "genero": grupo[:100] if grupo else "Geral",
-                                        "ano": 2026,
-                                        "resolucao": "HD",
-                                        "tipo_audio": "Dublado",
-                                        "idiomas_audio": ["PT-BR"],
-                                        "aprovado": True,
-                                        "link_ativo": True,
-                                    })
+                                    item_doc = await _montar_item_enriquecido(client, titulo, grupo, logo, url_norm, tmdb_key)
+                                    lote.append(item_doc)
                                     total_lido += 1
 
-                                    if len(lote) >= 500:
-                                        await _enviar_lote_500_supabase(client, lote, sb_key)
+                                    if len(lote) >= 150:
+                                        salvos_now = await _enviar_lote_supabase(client, lote, sb_key)
+                                        total_salvo += salvos_now
                                         lote.clear()
                                         await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
                                             "total_lido": total_lido,
-                                            "status_texto": f"Importando automático... {total_lido} itens processados",
+                                            "status_texto": f"Enriquecendo e salvando em lotes... {total_lido} lidos ({total_salvo} no lote)",
                                         })
-                                        await _asyncio.sleep(0.5)
+                                        await _asyncio.sleep(0.4)
                         if conectou:
                             break
                     except Exception as ex:
@@ -2067,15 +2192,23 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
                 raise RuntimeError(ultimo_erro or "403 Forbidden em todas as tentativas")
 
             if lote:
-                await _enviar_lote_500_supabase(client, lote, sb_key)
+                salvos_now = await _enviar_lote_supabase(client, lote, sb_key)
+                total_salvo += salvos_now
                 lote.clear()
+
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                "rodando": True,
+                "total_lido": total_lido,
+                "status_texto": f"Atualizando espelho do catalogo ({total_lido} itens processados)...",
+            })
+            await _refresh_view_agrupada(client, sb_key)
 
             agora_iso = _dt.datetime.utcnow().isoformat() + "Z"
             await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
                 "rodando": False,
                 "ultimo_sync": agora_iso,
                 "total_lido": total_lido,
-                "status_texto": f"Concluído ({total_lido} itens verificados sem duplicar)",
+                "status_texto": f"Concluído: {total_lido} itens categorizados e enriquecidos (duplicatas exatas ignoradas)",
             })
         except Exception as e:
             await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
@@ -2131,7 +2264,7 @@ async def salvar_lista_fixa(req: ListaFixaReq):
     headers["Prefer"] = "resolution=merge-duplicates,return=representation"
     payload = {
         "nome": req.nome.strip(),
-        "url": req.url.strip(),
+        "url": _normalizar_url_stream(req.url),
         "horario_sync": req.horario_sync.strip(),
         "ativa": req.ativa,
     }
@@ -2167,10 +2300,10 @@ async def sincronizar_lista_fixa_agora(lista_id: int):
         if not itens:
             raise HTTPException(status_code=404, detail="Lista fixa não encontrada")
         item = itens[0]
-    async with httpx.AsyncClient(timeout=15.0) as _c:
-        await _c.patch(
+        await client.patch(
             f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}",
             headers=sb_headers(sb_key),
-            json={"rodando": True, "status_texto": "Na fila do worker (500 em 500)..."},
+            json={"rodando": True, "status_texto": "Iniciando enriquecimento e envio em lotes..."},
         )
-    return {"ok": True, "mensagem": "Sincronização automática 500 em 500 iniciada"}
+    _asyncio.create_task(_motor_sync_lista_fixa(lista_id, item["url"], item.get("nome", "")))
+    return {"ok": True, "mensagem": "Sincronização enriquecida em lotes iniciada"}
