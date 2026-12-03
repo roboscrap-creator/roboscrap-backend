@@ -1723,19 +1723,29 @@ async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
             pass
     return extraidos
 
-async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient) -> list:
+async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient, forcar: bool = False) -> list:
+    # [BLINDADO - EPG DIA TODO RIGOROSO]
     import base64 as _b64
+    from datetime import datetime, timezone
     agora = _tb_time.time()
-    if _EPG_SPORTS_CACHE["exp"] > agora and _EPG_SPORTS_CACHE["canais"]:
+    if not forcar and _EPG_SPORTS_CACHE["exp"] > agora and _EPG_SPORTS_CACHE["canais"]:
         return _EPG_SPORTS_CACHE["canais"]
     sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
     if not sb_key:
         return []
     try:
+        filtro_or = ",".join([
+            "titulo.ilike.*caze*", "titulo.ilike.*disney*", "titulo.ilike.*espn*",
+            "titulo.ilike.*sportv*", "titulo.ilike.*premiere*", "titulo.ilike.*tnt*",
+            "titulo.ilike.*band*sport*", "titulo.ilike.*combate*", "titulo.ilike.*paramount*",
+            "titulo.ilike.*globo*", "titulo.ilike.*nosso*futebol*", "titulo.ilike.*nsports*",
+            "titulo.ilike.*dazn*", "titulo.ilike.*sbt*", "titulo.ilike.*record*",
+            "titulo.ilike.*max*", "titulo.ilike.*prime*",
+        ])
         r = await client.get(
-            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,url_stream&link_ativo=eq.true&or=(titulo.ilike.*caze*,titulo.ilike.*disney*,titulo.ilike.*espn*,titulo.ilike.*sportv*,titulo.ilike.*premiere*,titulo.ilike.*tnt*,titulo.ilike.*band*sport*,titulo.ilike.*combate*,titulo.ilike.*paramount*,titulo.ilike.*globo*)&limit=60",
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,url_stream&link_ativo=eq.true&or=({filtro_or})&limit=120",
             headers=sb_headers(sb_key),
-            timeout=8.0,
+            timeout=10.0,
         )
         if r.status_code != 200:
             return []
@@ -1743,13 +1753,33 @@ async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient) -> list:
     except Exception:
         return []
 
-    sem = _tb_asyncio.Semaphore(10)
+    sem = _tb_asyncio.Semaphore(12)
+
     def _dec(raw):
         s = str(raw or "").strip()
+        if not s:
+            return ""
         try:
             return _b64.b64decode(s).decode("utf-8", errors="ignore")
         except Exception:
             return s
+
+    def _parse_ts(val_ts, val_str):
+        try:
+            n = int(str(val_ts or "").strip())
+            if n > 1000000000:
+                return n
+        except Exception:
+            pass
+        s = str(val_str or "").strip()
+        if s:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    dt = datetime.strptime(s[:19], fmt).replace(tzinfo=timezone.utc)
+                    return int(dt.timestamp())
+                except Exception:
+                    pass
+        return 0
 
     async def _fetch_epg(row):
         async with sem:
@@ -1764,24 +1794,39 @@ async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient) -> list:
                 user, pwd, sid = segs[0], segs[1], re.sub(r"\.[a-zA-Z0-9]+$", "", segs[2])
             if not (pu.netloc and user and pwd and sid):
                 return None
-            epg_url = f"{pu.scheme}://{pu.netloc}/player_api.php?username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}&action=get_short_epg&stream_id={sid}&limit=6"
-            try:
-                repg = await client.get(epg_url, timeout=4.0)
-                if repg.status_code != 200:
-                    return None
-                listings = (repg.json() or {}).get("epg_listings") or []
-                textos = []
-                for it in listings:
-                    if isinstance(it, dict):
-                        textos.append(_dec(it.get("title")) + " " + _dec(it.get("description")))
-                junto = _norm_esporte(" ".join(textos))
-                if junto:
-                    return {"titulo": tit, "epg_norm": junto}
-            except Exception:
-                pass
+            base_api = f"{pu.scheme}://{pu.netloc}/player_api.php?username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}"
+            listings = []
+            for act in (f"get_simple_data_table&stream_id={sid}", f"get_short_epg&stream_id={sid}&limit=24"):
+                try:
+                    repg = await client.get(f"{base_api}&action={act}", timeout=5.0)
+                    if repg.status_code == 200:
+                        data = repg.json() or {}
+                        cand = data.get("epg_listings") or []
+                        if cand:
+                            listings = cand
+                            break
+                except Exception:
+                    pass
+            if not listings:
+                return None
+            programas = []
+            min_ts = int(agora) - 14400
+            max_ts = int(agora) + 129600
+            for it in listings:
+                if not isinstance(it, dict):
+                    continue
+                st_ts = _parse_ts(it.get("start_timestamp"), it.get("start"))
+                en_ts = _parse_ts(it.get("stop_timestamp"), it.get("end"))
+                if st_ts > 0 and (st_ts < min_ts or st_ts > max_ts):
+                    continue
+                txt_p = _norm_esporte(_dec(it.get("title")) + " " + _dec(it.get("description")))
+                if txt_p:
+                    programas.append({"texto": txt_p, "start_ts": st_ts, "stop_ts": en_ts})
+            if programas:
+                return {"titulo": tit, "titulo_norm": _norm_esporte(tit), "programas": programas}
             return None
 
-    res = await _tb_asyncio.gather(*[_fetch_epg(rw) for rw in rows[:45]], return_exceptions=True)
+    res = await _tb_asyncio.gather(*[_fetch_epg(rw) for rw in rows[:100]], return_exceptions=True)
     validos = [x for x in res if isinstance(x, dict)]
     if validos:
         _EPG_SPORTS_CACHE["canais"] = validos
@@ -1798,35 +1843,117 @@ async def sports_jogos_do_dia(forcar: bool = False):
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
         fntv_lista, epg_canais = await _tb_asyncio.gather(
             _buscar_canais_futebolnatv(client),
-            _buscar_epg_canais_esportivos(client),
+            _buscar_epg_canais_esportivos(client, forcar=forcar),
         )
 
+        def _variantes_time(nome: str) -> list:
+            n = _norm_esporte(nome)
+            if not n:
+                return []
+            vars_set = [n]
+            apelidos = {
+                "athletico pr": ["athletico", "atletico paranaense", "cap"],
+                "athletico paranaense": ["athletico", "athletico pr"],
+                "atletico mg": ["atletico mineiro", "galo"],
+                "atletico mineiro": ["atletico mg", "galo"],
+                "atletico go": ["atletico goianiense"],
+                "red bull bragantino": ["bragantino", "rb bragantino"],
+                "rb bragantino": ["bragantino", "red bull bragantino"],
+                "vasco da gama": ["vasco"],
+                "botafogo rj": ["botafogo"],
+                "flamengo rj": ["flamengo"],
+                "fluminense rj": ["fluminense"],
+                "sao paulo": ["sao paulo fc", "spfc"],
+                "internacional": ["inter"],
+                "paris saint germain": ["psg", "paris sg"],
+                "manchester city": ["man city"],
+                "manchester united": ["man united", "man utd"],
+                "real madrid": ["r madrid"],
+                "atletico madrid": ["atletico de madrid"],
+                "inter milan": ["inter de milao", "internazionale"],
+                "ac milan": ["milan"],
+                "bayern munich": ["bayern de munique", "bayern"],
+                "borussia dortmund": ["dortmund"],
+            }
+            for k, vs in apelidos.items():
+                if k in n:
+                    vars_set.extend(vs)
+            sem_sufixo = re.sub(r"\b(fc|ec|sc|ac|cf|rj|sp|mg|rs|pr|ba|pe|ce|go|clube|club|esporte|futebol)\b", " ", n)
+            sem_sufixo = re.sub(r"\s+", " ", sem_sufixo).strip()
+            if len(sem_sufixo) >= 4 and sem_sufixo not in vars_set:
+                vars_set.append(sem_sufixo)
+            return [v for v in dict.fromkeys(vars_set) if len(v) >= 4]
+
+        def _time_no_texto(variantes: list, texto: str) -> bool:
+            for v in variantes:
+                if re.search(r"(?:^|\s)" + re.escape(v) + r"(?:$|\s)", texto):
+                    return True
+                if len(v) >= 6 and v in texto:
+                    return True
+            return False
+
+        def _parse_data_iso_ts(data_iso: str) -> int:
+            s = (data_iso or "").strip()
+            if not s:
+                return 0
+            try:
+                from datetime import datetime, timezone
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return int(dt.timestamp())
+            except Exception:
+                return 0
+
         def _casar_emissora_fntv(casa: str, fora: str, emissora_atual: str) -> str:
-            c1, c2 = _norm_esporte(casa), _norm_esporte(fora)
+            v1, v2 = _variantes_time(casa), _variantes_time(fora)
             for item in fntv_lista:
                 t = item["texto_norm"]
-                if (len(c1) >= 4 and c1 in t) and (len(c2) >= 4 and c2 in t):
-                    return item["emissora"]
-            for item in fntv_lista:
-                t = item["texto_norm"]
-                if (len(c1) >= 5 and c1 in t) or (len(c2) >= 5 and c2 in t):
+                if _time_no_texto(v1, t) and _time_no_texto(v2, t):
                     return item["emissora"]
             low_em = (emissora_atual or "").lower()
             if any(us in low_em for us in _EMISSORAS_US):
                 return ""
             return emissora_atual
 
-        def _casar_canal_epg(casa: str, fora: str) -> str:
-            c1, c2 = _norm_esporte(casa), _norm_esporte(fora)
+        def _casar_canal_epg(casa: str, fora: str, data_iso: str = "", emissora_hint: str = "") -> str:
+            v1, v2 = _variantes_time(casa), _variantes_time(fora)
+            if not v1 or not v2:
+                return ""
+            jogo_ts = _parse_data_iso_ts(data_iso)
+            em_norm = _norm_esporte(emissora_hint)
+            em_tokens = [tok for tok in em_norm.split() if len(tok) >= 3 and tok not in ("tv", "hd", "fhd", "mais")]
+
+            melhor_titulo = ""
+            melhor_score = -1
+
             for c in epg_canais:
-                t = c["epg_norm"]
-                if (len(c1) >= 4 and c1 in t) and (len(c2) >= 4 and c2 in t):
-                    return c["titulo"]
-            for c in epg_canais:
-                t = c["epg_norm"]
-                if (len(c1) >= 5 and c1 in t) or (len(c2) >= 5 and c2 in t):
-                    return c["titulo"]
-            return ""
+                progs = c.get("programas") or []
+                tit_norm = c.get("titulo_norm") or _norm_esporte(c.get("titulo") or "")
+                for pr in progs:
+                    t = pr.get("texto") or ""
+                    if not (_time_no_texto(v1, t) and _time_no_texto(v2, t)):
+                        continue
+                    st_ts = int(pr.get("start_ts") or 0)
+                    en_ts = int(pr.get("stop_ts") or 0)
+                    if jogo_ts > 0 and st_ts > 0:
+                        diff_ini = abs(st_ts - jogo_ts)
+                        dentro_bloco = (st_ts - 1800 <= jogo_ts <= en_ts) if en_ts > st_ts else False
+                        if diff_ini > 5400 and not dentro_bloco:
+                            continue
+                    score = 100
+                    if jogo_ts > 0 and st_ts > 0 and abs(st_ts - jogo_ts) <= 1800:
+                        score += 25
+                    if em_tokens and any(tok in tit_norm for tok in em_tokens):
+                        score += 50
+                    if "fhd" in tit_norm or "4k" in tit_norm or "1080" in tit_norm:
+                        score += 15
+                    elif "hd" in tit_norm:
+                        score += 8
+                    if score > melhor_score:
+                        melhor_score = score
+                        melhor_titulo = c["titulo"]
+            return melhor_titulo
 
         async def _buscar_janela(dias: int):
             encontrados, vistos = [], set()
@@ -1873,7 +2000,7 @@ async def sports_jogos_do_dia(forcar: bool = False):
                             if names:
                                 emissora = str(names[0])
                         emissora = _casar_emissora_fntv(t_casa, t_fora, emissora)
-                        canal_epg = _casar_canal_epg(t_casa, t_fora)
+                        canal_epg = _casar_canal_epg(t_casa, t_fora, str(ev.get("date") or ""), emissora)
                         out.append({
                             "id": str(ev.get("id") or f"{slug}_{t_casa}_{t_fora}"),
                             "campeonato": nome_liga,

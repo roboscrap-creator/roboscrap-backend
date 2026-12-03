@@ -1,0 +1,24 @@
+{
+  "versao": 1,
+  "repositorio": "roboscrap-backend",
+  "atualizado_em": "2026-12-03T04:21:19Z",
+  "verificador_sha256": "ebf035ce76dafa608f66555b256753be003d4f684a143a7745050af7aebd07c4",
+  "obrigatorios": [
+    {
+      "arquivo": "main.py",
+      "padrao": "[BLINDADO - EPG DIA TODO RIGOROSO]"
+    },
+    {
+      "arquivo": "main.py",
+      "padrao": "[BLINDADO - REFRESH VIEW AGRUPADA]"
+    }
+  ],
+  "proibidos": [
+    {
+      "arquivo": "main.py",
+      "padrao": "get_short_epg&stream_id={sid}&limit=6",
+      "motivo": "EPG curto proibido; usar get_simple_data_table"
+    }
+  ],
+  "assinatura_hmac": "4d93050d53d67a726adedb9d428477b7252de85ee64118b1d85511e8a42846db"
+}

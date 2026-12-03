@@ -1,28 +1,59 @@
 #!/usr/bin/env python3
-import py_compile, sys
+import os, sys, json, hmac, hashlib
 from pathlib import Path
 
-repo = Path(__file__).resolve().parent.parent
-main_py = repo / "main.py"
-txt = main_py.read_text(encoding="utf-8")
-erros = []
+REPO = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = REPO / "scripts" / "blindagem_irrevogavel.json"
+KEY_FILE = Path.home() / ".cinemax_blindagem.key"
 
-if "rpc/exec_sql" in txt:
-    erros.append("REGRESSAO: main.py voltou a usar rpc/exec_sql (inexistente). Use rpc/refresh_catalogo_agrupado_view.")
-if "rpc/refresh_catalogo_agrupado_view" not in txt:
-    erros.append("REGRESSAO: rpc/refresh_catalogo_agrupado_view foi removido de main.py.")
-if "def auditoria_status" not in txt:
-    erros.append("REGRESSAO: modulo de auditoria continua da madrugada foi removido de main.py.")
+def sha256_file(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
 
-try:
-    py_compile.compile(str(main_py), doraise=True)
-except Exception as e:
-    erros.append(f"ERRO SINTAXE main.py: {e}")
+def canonical_payload(data: dict) -> bytes:
+    clone = {k: v for k, v in data.items() if k != "assinatura_hmac"}
+    return json.dumps(clone, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-if erros:
-    print("BLINDAGEM BLOQUEOU O COMMIT:")
-    for e in erros:
-        print(" - " + e)
+def get_master_key() -> str:
+    k = os.getenv("BLINDAGEM_MASTER_KEY", "").strip()
+    if k:
+        return k
+    return KEY_FILE.read_text(encoding="utf-8").strip() if KEY_FILE.exists() else ""
+
+if not MANIFEST_PATH.exists():
+    print("ERRO FATAL: scripts/blindagem_irrevogavel.json ausente!")
     sys.exit(1)
 
-print("OK: Blindagem roboscrap-backend verificada com sucesso!")
+manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+erros = []
+
+hash_esp = manifest.get("verificador_sha256", "")
+if hash_esp and sha256_file(Path(__file__).resolve()) != hash_esp:
+    erros.append("VIOLACAO CRITICA: scripts/verificar_blindagem.py adulterado sem Chave Mestra!")
+
+chave = get_master_key()
+ass = manifest.get("assinatura_hmac", "")
+if chave:
+    esp = hmac.new(chave.encode("utf-8"), canonical_payload(manifest), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(ass, esp):
+        erros.append("VIOLACAO CRITICA: assinatura HMAC de blindagem_irrevogavel.json INVALIDA!")
+elif len(ass) != 64:
+    erros.append("VIOLACAO CRITICA: manifesto sem assinatura HMAC valida.")
+
+for r in manifest.get("obrigatorios", []):
+    arq = REPO / r["arquivo"]
+    if not arq.exists():
+        erros.append(f"REGRESSAO: arquivo ausente -> {r['arquivo']} ({r['padrao']})")
+    elif r["padrao"] not in arq.read_text(encoding="utf-8", errors="replace"):
+        erros.append(f"REGRESSAO IRREVOGAVEL em {r['arquivo']}: removido -> {r['padrao']}")
+
+for r in manifest.get("proibidos", []):
+    arq = REPO / r["arquivo"]
+    if arq.exists() and r["padrao"] in arq.read_text(encoding="utf-8", errors="replace"):
+        erros.append(f"REGRESSAO PROIBIDA em {r['arquivo']}: voltou -> {r['padrao']} ({r.get('motivo','')})")
+
+if erros:
+    print("BLOQUEADO PELA BLINDAGEM IRREVOGAVEL:\n - " + "\n - ".join(erros))
+    sys.exit(1)
+
+modo = "HMAC VERIFICADO" if chave else "CI sem Secret"
+print(f"BLINDAGEM IRREVOGAVEL OK: {len(manifest.get('obrigatorios',[]))} contratos, {len(manifest.get('proibidos',[]))} bloqueios [{modo}].")
