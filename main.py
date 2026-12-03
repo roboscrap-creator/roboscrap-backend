@@ -1198,35 +1198,190 @@ async def tmdb_season_proxy(tmdb_id: int, temporada: int):
             raise HTTPException(status_code=r.status_code, detail="Falha ao consultar temporada TMDB")
         return r.json()
 
-_TRENDING_CACHE = {"exp": 0.0, "semana": [], "mes": []}
+_TRENDING_CACHE = {"exp": 0.0, "hoje": [], "semana": [], "mes": [], "itens": []}
+_TMDB_GENEROS_PT = {
+    28: "Ação", 12: "Aventura", 16: "Animação", 35: "Comédia", 80: "Crime",
+    99: "Documentário", 18: "Drama", 10751: "Família", 14: "Fantasia",
+    36: "História", 27: "Terror", 10402: "Música", 9648: "Mistério",
+    10749: "Romance", 878: "Ficção Científica", 10770: "Cinema TV",
+    53: "Suspense", 10752: "Guerra", 37: "Faroeste",
+    10759: "Ação e Aventura", 10762: "Kids", 10763: "Notícias",
+    10764: "Reality", 10765: "Ficção Científica e Fantasia", 10766: "Novela",
+    10767: "Talk Show", 10768: "Guerra e Política",
+}
+
+
+async def _sincronizar_tendencias_supabase(itens: list) -> dict:
+    # [BLINDADO - TENDENCIAS TMDB HOJE SEMANA AUTO EM BREVE]
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key or not itens:
+        return {"inseridos": 0, "ignorados": 0}
+    inseridos = 0
+    ignorados = 0
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            colunas = await _obter_colunas_midia(client, SUPABASE_URL, sb_key)
+            tids = [str(it["tmdb_id"]) for it in itens if it.get("tmdb_id")]
+            existentes_ids = set()
+            if tids:
+                in_clause = ",".join(tids[:80])
+                r_ex = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=tmdb_id,titulo&tmdb_id=in.({in_clause})&limit=500",
+                    headers=sb_headers(sb_key),
+                )
+                if r_ex.status_code == 200 and isinstance(r_ex.json(), list):
+                    for rw in r_ex.json():
+                        if rw.get("tmdb_id"):
+                            existentes_ids.add(int(rw["tmdb_id"]))
+
+            for it in itens:
+                tid = int(it.get("tmdb_id") or 0)
+                tit = str(it.get("titulo") or "").strip()
+                if not tid or not tit or tid in existentes_ids:
+                    ignorados += 1
+                    continue
+                r_t = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id&titulo=ilike.{urllib.parse.quote(tit)}&limit=1",
+                    headers=sb_headers(sb_key),
+                )
+                if r_t.status_code == 200 and isinstance(r_t.json(), list) and r_t.json():
+                    ignorados += 1
+                    continue
+
+                eh_serie = bool(it.get("is_serie"))
+                tag_tr = "em breve, trending_hoje" if it.get("posicao_hoje", 999) < 999 else "em breve, trending_semana"
+                payload_raw = {
+                    "titulo": tit,
+                    "serie_nome": tit if eh_serie else "",
+                    "tmdb_id": tid,
+                    "nota_imdb": float(it.get("nota_imdb") or 0.0),
+                    "categoria": "Série" if eh_serie else "Filme",
+                    "temporada": 1 if eh_serie else 0,
+                    "episodio": 1 if eh_serie else 0,
+                    "url_stream": "",
+                    "formato": "em_breve",
+                    "capa_url": str(it.get("capa_url") or ""),
+                    "banner_url": str(it.get("banner_url") or ""),
+                    "sinopse": str(it.get("sinopse") or ""),
+                    "genero": str(it.get("genero") or ""),
+                    "ano": str(it.get("ano") or ""),
+                    "tags": tag_tr,
+                    "aprovado": True,
+                    "link_ativo": True,
+                }
+                payload = {k: v for k, v in payload_raw.items() if k in colunas}
+                r_ins = await client.post(
+                    f"{SUPABASE_URL}/rest/v1/catalogo_midia",
+                    headers={**sb_headers(sb_key), "Prefer": "return=minimal"},
+                    json=payload,
+                )
+                if r_ins.status_code in (200, 201, 204):
+                    inseridos += 1
+                    existentes_ids.add(tid)
+                else:
+                    ignorados += 1
+    except Exception:
+        pass
+    return {"inseridos": inseridos, "ignorados": ignorados}
+
 
 @app.get("/tmdb/trending")
-async def tmdb_trending_proxy():
+async def tmdb_trending_proxy(forcar: bool = False):
     import time as _tr_time
     agora = _tr_time.time()
-    if _TRENDING_CACHE["exp"] > agora and (_TRENDING_CACHE["semana"] or _TRENDING_CACHE["mes"]):
-        return {"semana": _TRENDING_CACHE["semana"], "mes": _TRENDING_CACHE["mes"], "cache": True}
+    if not forcar and _TRENDING_CACHE["exp"] > agora and (_TRENDING_CACHE["hoje"] or _TRENDING_CACHE["semana"]):
+        return {
+            "hoje": _TRENDING_CACHE["hoje"],
+            "semana": _TRENDING_CACHE["semana"],
+            "mes": _TRENDING_CACHE["mes"],
+            "itens": _TRENDING_CACHE["itens"],
+            "cache": True,
+        }
 
     tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not tmdb_key:
-        return {"semana": [], "mes": [], "erro": "TMDB_API_KEY ausente"}
+        return {"hoje": [], "semana": [], "mes": [], "itens": [], "erro": "TMDB_API_KEY ausente"}
 
+    hoje_ids = []
     semana_ids = []
     mes_ids = []
+    itens_map = {}
+
+    def _registrar_item(item: dict, media_type: str, pos_hoje: int = 999, pos_semana: int = 999):
+        tid = item.get("id")
+        if not tid:
+            return
+        mt = media_type or str(item.get("media_type") or "movie").lower()
+        if mt not in ("movie", "tv"):
+            return
+        eh_serie = mt == "tv"
+        titulo = str(item.get("title") or item.get("name") or item.get("original_title") or item.get("original_name") or "").strip()
+        if not titulo:
+            return
+        poster = str(item.get("poster_path") or "").strip()
+        backdrop = str(item.get("backdrop_path") or "").strip()
+        data_l = str(item.get("release_date") or item.get("first_air_date") or "").strip()
+        gids = item.get("genre_ids") or []
+        generos = ", ".join([_TMDB_GENEROS_PT[g] for g in gids if g in _TMDB_GENEROS_PT][:3])
+        nota = round(float(item.get("vote_average") or 0.0), 1)
+        prev = itens_map.get(tid)
+        if prev:
+            prev["posicao_hoje"] = min(prev["posicao_hoje"], pos_hoje)
+            prev["posicao_semana"] = min(prev["posicao_semana"], pos_semana)
+            return
+        itens_map[tid] = {
+            "tmdb_id": int(tid),
+            "titulo": titulo,
+            "categoria": "Série" if eh_serie else "Filme",
+            "is_serie": eh_serie,
+            "capa_url": f"https://image.tmdb.org/t/p/w500{poster}" if poster else "",
+            "banner_url": f"https://image.tmdb.org/t/p/w1280{backdrop}" if backdrop else "",
+            "sinopse": str(item.get("overview") or "").strip(),
+            "genero": generos,
+            "ano": data_l[:4] if len(data_l) >= 4 else "",
+            "nota_imdb": nota,
+            "posicao_hoje": pos_hoje,
+            "posicao_semana": pos_semana,
+        }
+
     async with httpx.AsyncClient(timeout=12.0) as client:
-        for pg in (1, 2, 3):
-            try:
-                r = await client.get(
-                    "https://api.themoviedb.org/3/trending/all/week",
-                    params={"api_key": tmdb_key, "language": "pt-BR", "page": pg},
-                )
-                if r.status_code == 200:
-                    for item in (r.json().get("results") or []):
-                        tid = item.get("id")
-                        if tid and tid not in semana_ids:
-                            semana_ids.append(tid)
-            except Exception:
-                pass
+        for endpoint in ("movie", "tv"):
+            pos = 0
+            for pg in (1, 2):
+                try:
+                    r = await client.get(
+                        f"https://api.themoviedb.org/3/trending/{endpoint}/day",
+                        params={"api_key": tmdb_key, "language": "pt-BR", "page": pg},
+                    )
+                    if r.status_code == 200:
+                        for item in (r.json().get("results") or []):
+                            tid = item.get("id")
+                            if tid:
+                                pos += 1
+                                if tid not in hoje_ids:
+                                    hoje_ids.append(tid)
+                                _registrar_item(item, endpoint, pos_hoje=pos)
+                except Exception:
+                    pass
+
+        for endpoint in ("movie", "tv"):
+            pos = 0
+            for pg in (1, 2):
+                try:
+                    r = await client.get(
+                        f"https://api.themoviedb.org/3/trending/{endpoint}/week",
+                        params={"api_key": tmdb_key, "language": "pt-BR", "page": pg},
+                    )
+                    if r.status_code == 200:
+                        for item in (r.json().get("results") or []):
+                            tid = item.get("id")
+                            if tid:
+                                pos += 1
+                                if tid not in semana_ids:
+                                    semana_ids.append(tid)
+                                _registrar_item(item, endpoint, pos_semana=pos)
+                except Exception:
+                    pass
 
         for endpoint in ("movie", "tv"):
             for pg in (1, 2):
@@ -1243,12 +1398,42 @@ async def tmdb_trending_proxy():
                 except Exception:
                     pass
 
-    if semana_ids or mes_ids:
+    itens_ordenados = sorted(
+        itens_map.values(),
+        key=lambda x: (x["posicao_hoje"], x["posicao_semana"], -x["nota_imdb"]),
+    )
+
+    if hoje_ids or semana_ids or mes_ids:
+        _TRENDING_CACHE["hoje"] = hoje_ids
         _TRENDING_CACHE["semana"] = semana_ids
         _TRENDING_CACHE["mes"] = mes_ids
+        _TRENDING_CACHE["itens"] = itens_ordenados
         _TRENDING_CACHE["exp"] = agora + (6 * 3600)
+        try:
+            _tb_asyncio.create_task(_sincronizar_tendencias_supabase(itens_ordenados))
+        except Exception:
+            pass
 
-    return {"semana": semana_ids, "mes": mes_ids, "cache": False}
+    return {
+        "hoje": hoje_ids,
+        "semana": semana_ids,
+        "mes": mes_ids,
+        "itens": itens_ordenados,
+        "cache": False,
+    }
+
+
+@app.get("/tmdb/sync-tendencias")
+async def tmdb_sync_tendencias():
+    dados = await tmdb_trending_proxy(forcar=True)
+    res_sync = await _sincronizar_tendencias_supabase(dados.get("itens") or [])
+    return {
+        "ok": True,
+        "total_hoje": len(dados.get("hoje") or []),
+        "total_semana": len(dados.get("semana") or []),
+        "total_itens": len(dados.get("itens") or []),
+        "supabase_sync": res_sync,
+    }
 
 
 # ==============================================================================

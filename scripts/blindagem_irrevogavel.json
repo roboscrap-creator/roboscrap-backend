@@ -1,7 +1,7 @@
 {
   "versao": 1,
   "repositorio": "roboscrap-backend",
-  "atualizado_em": "2026-12-03T04:21:19Z",
+  "atualizado_em": "2026-12-03T05:10:04Z",
   "verificador_sha256": "ebf035ce76dafa608f66555b256753be003d4f684a143a7745050af7aebd07c4",
   "obrigatorios": [
     {
@@ -11,6 +11,10 @@
     {
       "arquivo": "main.py",
       "padrao": "[BLINDADO - REFRESH VIEW AGRUPADA]"
+    },
+    {
+      "arquivo": "main.py",
+      "padrao": "[BLINDADO - TENDENCIAS TMDB HOJE SEMANA AUTO EM BREVE]"
     }
   ],
   "proibidos": [
@@ -20,5 +24,5 @@
       "motivo": "EPG curto proibido; usar get_simple_data_table"
     }
   ],
-  "assinatura_hmac": "4d93050d53d67a726adedb9d428477b7252de85ee64118b1d85511e8a42846db"
+  "assinatura_hmac": "0784191ca178a74975bd4b70344afc98a052a62ac5de4ecad103b40ed174852c"
 }
