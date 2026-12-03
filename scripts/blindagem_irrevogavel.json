@@ -1,12 +1,16 @@
 {
   "versao": 1,
   "repositorio": "roboscrap-backend",
-  "atualizado_em": "2026-12-03T14:54:19Z",
+  "atualizado_em": "2026-12-03T23:59:05Z",
   "verificador_sha256": "ebf035ce76dafa608f66555b256753be003d4f684a143a7745050af7aebd07c4",
   "obrigatorios": [
     {
       "arquivo": "main.py",
       "padrao": "[BLINDADO - EPG DIA TODO RIGOROSO]"
+    },
+    {
+      "arquivo": "main.py",
+      "padrao": "[BLINDADO - HEADERS ANTI 403 M3U]"
     },
     {
       "arquivo": "main.py",
@@ -28,5 +32,5 @@
       "motivo": "EPG curto proibido; usar get_simple_data_table"
     }
   ],
-  "assinatura_hmac": "bbd3f74b60f2195755ac06fb3ddb651cda016d73da26976b19369a60585dea02"
+  "assinatura_hmac": "e7d6d086a03a835219e51b9c9bad9763a98f2ad7e6a1d206d333d4af42d8a356"
 }

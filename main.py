@@ -2464,9 +2464,12 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
             })
 
             meta_atual = None
+            # [BLINDADO - HEADERS ANTI 403 M3U] Multiplos User-Agents de players IPTV + Chrome completo contra bloqueio 403.
             tentativas_headers = [
+                {"User-Agent": "VLC/3.0.20 LibVLC/3.0.20", "Accept": "*/*"},
+                {"User-Agent": "TiviMate/4.7.0 (Linux; Android 12)", "Accept": "*/*"},
                 {"User-Agent": "IPTVSmartersPlayer", "Accept": "*/*"},
-                {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "Accept": "*/*", "Accept-Language": "pt-BR,pt;q=0.9"},
+                {"User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", "Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "pt-BR,pt;q=0.9", "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none", "Upgrade-Insecure-Requests": "1"},
                 {"User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; TV Box)", "Accept": "*/*"},
             ]
             urls_teste = [url]

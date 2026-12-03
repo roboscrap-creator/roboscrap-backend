@@ -1,5 +1,5 @@
 # PASSAGEM DE BASTAO — roboscrap-backend
-Gerado em: 2026-12-03 11:54:19
+Gerado em: 2026-12-03 20:59:05
 
 # MANUAL DE CONTINUIDADE PARA A GEMINI — RoboScrap Backend (FastAPI no Render)
 
@@ -40,6 +40,7 @@ Gerado em: 2026-12-03 11:54:19
 ## Contratos Irrevogaveis Ativos (PROIBIDO REMOVER OU DESFAZER)
 
 - `main.py` -> `[BLINDADO - EPG DIA TODO RIGOROSO]`
+- `main.py` -> `[BLINDADO - HEADERS ANTI 403 M3U]`
 - `main.py` -> `[BLINDADO - REFRESH MAT VIEW AUTOMATICO]`
 - `main.py` -> `[BLINDADO - REFRESH VIEW AGRUPADA]`
 - `main.py` -> `[BLINDADO - TENDENCIAS TMDB HOJE SEMANA AUTO EM BREVE]`
@@ -50,6 +51,7 @@ Gerado em: 2026-12-03 11:54:19
 
 ## Ultimos 12 Commits
 ```
+01092aa feat(backend): Bloco 34 - endpoint /catalog/refresh-mat para atualizar view materializada
 1f7353e feat(tmdb): tendencias Hoje/Semana + auto-cadastro Em Breve no Supabase
 6838724 fix(epg): EPG dia todo rigoroso + blindagem irrevogavel HMAC + manual Gemini
 7bf5a1d fix: refresh view oficial e blindagem anti-regressao
@@ -61,6 +63,5 @@ a07f57d chore: semaforo de enriquecimento, root route e filtro de colunas
 a249b62 feat: listas M3U fixas com motor automatico 500 em 500 e agendador diario
 1dc8d18 feat: cruzamento EPG IPTV + FutebolNaTV para canal exato dos jogos
 ee4955e fix: corrige aspas no regex gamecard
-17aab2d feat: cruzamento ESPN + FutebolNaTV sem sub-20/serie B e bloqueio adultos
 ```
 
