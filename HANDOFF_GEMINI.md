@@ -1,5 +1,5 @@
 # PASSAGEM DE BASTAO — roboscrap-backend
-Gerado em: 2026-12-03 01:21:39
+Gerado em: 2026-12-03 11:54:19
 
 # MANUAL DE CONTINUIDADE PARA A GEMINI — RoboScrap Backend (FastAPI no Render)
 
@@ -40,7 +40,9 @@ Gerado em: 2026-12-03 01:21:39
 ## Contratos Irrevogaveis Ativos (PROIBIDO REMOVER OU DESFAZER)
 
 - `main.py` -> `[BLINDADO - EPG DIA TODO RIGOROSO]`
+- `main.py` -> `[BLINDADO - REFRESH MAT VIEW AUTOMATICO]`
 - `main.py` -> `[BLINDADO - REFRESH VIEW AGRUPADA]`
+- `main.py` -> `[BLINDADO - TENDENCIAS TMDB HOJE SEMANA AUTO EM BREVE]`
 
 ## Regressoes Proibidas (NUNCA REINTRODUZIR)
 
@@ -48,6 +50,8 @@ Gerado em: 2026-12-03 01:21:39
 
 ## Ultimos 12 Commits
 ```
+1f7353e feat(tmdb): tendencias Hoje/Semana + auto-cadastro Em Breve no Supabase
+6838724 fix(epg): EPG dia todo rigoroso + blindagem irrevogavel HMAC + manual Gemini
 7bf5a1d fix: refresh view oficial e blindagem anti-regressao
 efed64a feat: auditoria continua madrugada 02h-06h
 a07f57d chore: semaforo de enriquecimento, root route e filtro de colunas
@@ -58,7 +62,5 @@ a249b62 feat: listas M3U fixas com motor automatico 500 em 500 e agendador diari
 1dc8d18 feat: cruzamento EPG IPTV + FutebolNaTV para canal exato dos jogos
 ee4955e fix: corrige aspas no regex gamecard
 17aab2d feat: cruzamento ESPN + FutebolNaTV sem sub-20/serie B e bloqueio adultos
-a8e3fce feat: Telecine BR e gestao automatica de links quebrados
-d0fb463 feat: worker automatico de pedidos e sync em massa de notas IMDb
 ```
 

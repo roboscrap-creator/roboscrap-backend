@@ -3010,3 +3010,26 @@ async def auditoria_refresh_view_endpoint():
     async with _aud_httpx.AsyncClient(verify=False) as client:
         await _aud_refresh_view(client, sb_url, headers)
     return {"ok": True, "mensagem": "catalogo_agrupado_view atualizada."}
+
+
+# [BLINDADO - REFRESH MAT VIEW AUTOMATICO] Atualiza a catalogo_agrupado_mat no Supabase sob demanda ou apos sync.
+async def _refresh_catalogo_mat_supabase() -> bool:
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            r = await client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/refresh_catalogo_mat",
+                headers=sb_headers(sb_key),
+                json={},
+            )
+            return r.status_code in (200, 204)
+    except Exception:
+        return False
+
+
+@app.get("/catalog/refresh-mat")
+async def catalog_refresh_mat():
+    ok = await _refresh_catalogo_mat_supabase()
+    return {"ok": ok, "view": "catalogo_agrupado_mat"}
