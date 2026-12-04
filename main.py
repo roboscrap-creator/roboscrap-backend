@@ -3143,3 +3143,95 @@ async def tmdb_catalogo_plataforma(slug: str):
     }
     _PLAT_CACHE[chave] = {"ts": now, "data": data}
     return data
+
+
+# [BLINDADO - ADMIN USUARIOS 12H E TOTAL] Gestao de usuarios individuais com liberacao 12h ou total via SUPABASE_SERVICE_KEY.
+@app.get("/admin/usuarios")
+async def admin_listar_usuarios():
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        return {"ok": False, "erro": "SUPABASE_SERVICE_KEY ausente", "usuarios": []}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/usuarios_acesso?select=*&order=criado_em.desc&limit=200",
+            headers=sb_headers(sb_key),
+        )
+        if r.status_code == 200:
+            return {"ok": True, "usuarios": r.json()}
+        return {"ok": False, "erro": r.text[:200], "usuarios": []}
+
+@app.post("/admin/usuarios")
+async def admin_salvar_usuario(dados: dict):
+    import datetime as _dt
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        return {"ok": False, "erro": "SUPABASE_SERVICE_KEY ausente"}
+    nome = str(dados.get("nome") or "").strip()
+    codigo = str(dados.get("codigo_acesso") or "").strip().upper()
+    if not nome or not codigo:
+        return {"ok": False, "erro": "Informe nome e codigo_acesso"}
+    tipo = "12h" if str(dados.get("tipo_liberacao") or "total").lower() == "12h" else "total"
+    expira = None
+    if tipo == "12h":
+        expira = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=12)).isoformat()
+    payload = {
+        "nome": nome,
+        "codigo_acesso": codigo,
+        "lista_usuario": str(dados.get("lista_usuario") or "").strip(),
+        "lista_senha": str(dados.get("lista_senha") or "").strip(),
+        "lista_host": str(dados.get("lista_host") or "").strip(),
+        "tipo_liberacao": tipo,
+        "ativo": bool(dados.get("ativo", True)),
+        "expira_em": expira,
+    }
+    hdr = dict(sb_headers(sb_key))
+    hdr["Prefer"] = "resolution=merge-duplicates,return=representation"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.post(
+            f"{SUPABASE_URL}/rest/v1/usuarios_acesso?on_conflict=codigo_acesso",
+            headers=hdr,
+            json=payload,
+        )
+        if r.status_code in (200, 201):
+            return {"ok": True, "usuario": r.json()}
+        return {"ok": False, "erro": r.text[:250]}
+
+@app.post("/admin/usuarios/{uid}/acao")
+async def admin_acao_usuario(uid: str, dados: dict):
+    import datetime as _dt
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        return {"ok": False, "erro": "SUPABASE_SERVICE_KEY ausente"}
+    acao = str(dados.get("acao") or "").strip().lower()
+    patch = {}
+    if acao == "renovar_12h":
+        patch = {
+            "ativo": True,
+            "tipo_liberacao": "12h",
+            "expira_em": (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=12)).isoformat(),
+        }
+    elif acao == "liberar_total":
+        patch = {"ativo": True, "tipo_liberacao": "total", "expira_em": None}
+    elif acao == "alternar_ativo":
+        patch = {"ativo": bool(dados.get("ativo", True))}
+    else:
+        return {"ok": False, "erro": "Acao invalida"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/usuarios_acesso?id=eq.{uid}",
+            headers=sb_headers(sb_key),
+            json=patch,
+        )
+        return {"ok": r.status_code in (200, 204), "status": r.status_code}
+
+@app.delete("/admin/usuarios/{uid}")
+async def admin_excluir_usuario(uid: str):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        return {"ok": False, "erro": "SUPABASE_SERVICE_KEY ausente"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.delete(
+            f"{SUPABASE_URL}/rest/v1/usuarios_acesso?id=eq.{uid}",
+            headers=sb_headers(sb_key),
+        )
+        return {"ok": r.status_code in (200, 204)}

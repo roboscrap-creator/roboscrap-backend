@@ -1,5 +1,5 @@
 # PASSAGEM DE BASTAO — roboscrap-backend
-Gerado em: 2026-12-04 11:02:56
+Gerado em: 2026-12-04 18:09:02
 
 # MANUAL DE CONTINUIDADE PARA A GEMINI — RoboScrap Backend (FastAPI no Render)
 
@@ -39,6 +39,7 @@ Gerado em: 2026-12-04 11:02:56
 
 ## Contratos Irrevogaveis Ativos (PROIBIDO REMOVER OU DESFAZER)
 
+- `main.py` -> `[BLINDADO - ADMIN USUARIOS 12H E TOTAL]`
 - `main.py` -> `[BLINDADO - EPG DIA TODO RIGOROSO]`
 - `main.py` -> `[BLINDADO - HEADERS ANTI 403 M3U]`
 - `main.py` -> `[BLINDADO - REFRESH MAT VIEW AUTOMATICO]`
@@ -52,6 +53,7 @@ Gerado em: 2026-12-04 11:02:56
 
 ## Ultimos 12 Commits
 ```
+d6af032 feat(tmdb): Bloco 40 - endpoint /tmdb/plataforma/{slug} com 240 titulos BR e lancamentos no topo
 f894775 feat(m3u): sync de listas fixas via proxy VPS OVH (anti-403)
 e67b105 fix(m3u): adicionar headers VLC/TiviMate/Chrome Android anti-403 nas listas fixas
 01092aa feat(backend): Bloco 34 - endpoint /catalog/refresh-mat para atualizar view materializada
@@ -63,6 +65,5 @@ a07f57d chore: semaforo de enriquecimento, root route e filtro de colunas
 670b027 feat: enriquecimento pre-catalogo, lotes e deduplicacao nas listas fixas
 428f7a6 fix: enfileirar sync de listas fixas para worker sem bloqueio de IP
 4b5bd7f fix: rotacionar User-Agent e tentar HTTP/HTTPS contra 403 em listas M3U
-a249b62 feat: listas M3U fixas com motor automatico 500 em 500 e agendador diario
 ```
 

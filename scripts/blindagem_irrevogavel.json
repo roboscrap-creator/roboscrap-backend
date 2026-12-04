@@ -1,9 +1,13 @@
 {
   "versao": 1,
   "repositorio": "roboscrap-backend",
-  "atualizado_em": "2026-12-04T14:02:56Z",
+  "atualizado_em": "2026-12-04T21:09:01Z",
   "verificador_sha256": "ebf035ce76dafa608f66555b256753be003d4f684a143a7745050af7aebd07c4",
   "obrigatorios": [
+    {
+      "arquivo": "main.py",
+      "padrao": "[BLINDADO - ADMIN USUARIOS 12H E TOTAL]"
+    },
     {
       "arquivo": "main.py",
       "padrao": "[BLINDADO - EPG DIA TODO RIGOROSO]"
@@ -36,5 +40,5 @@
       "motivo": "EPG curto proibido; usar get_simple_data_table"
     }
   ],
-  "assinatura_hmac": "524c3583b67afdf4448a80d0c5c329113ab0b34f097964a8aeaee46d2b152d3e"
+  "assinatura_hmac": "68fca23180f547324325754e47bfc7919b4dcd35622109f6fe21d2d3c7474ec7"
 }
