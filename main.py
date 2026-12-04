@@ -3044,3 +3044,102 @@ async def _refresh_catalogo_mat_supabase() -> bool:
 async def catalog_refresh_mat():
     ok = await _refresh_catalogo_mat_supabase()
     return {"ok": ok, "view": "catalogo_agrupado_mat"}
+
+
+# [BLINDADO - TMDB PLATAFORMAS OFICIAL BR CACHE 6H] Catalogo oficial TMDB Brasil por plataforma com lancamentos no topo.
+_PLAT_CACHE = {}
+_PLAT_PROVIDERS = {
+    "netflix": "8",
+    "prime": "119",
+    "primevideo": "119",
+    "amazon": "119",
+    "disney": "337",
+    "disney+": "337",
+    "hbo": "1899|384",
+    "hbomax": "1899|384",
+    "max": "1899|384",
+    "telecine": "227|307",
+    "globoplay": "307",
+    "apple": "350",
+    "appletv": "350",
+    "paramount": "531",
+}
+
+@app.get("/tmdb/plataforma/{slug}")
+async def tmdb_catalogo_plataforma(slug: str):
+    import time as _t, asyncio as _a, re as _r
+    chave = _r.sub(r"[^a-z0-9+]", "", (slug or "").lower())
+    prov = _PLAT_PROVIDERS.get(chave)
+    if not prov:
+        for k, v in _PLAT_PROVIDERS.items():
+            if k in chave or chave in k:
+                prov = v
+                chave = k
+                break
+    if not prov:
+        return {"ok": False, "erro": "Plataforma desconhecida", "itens": [], "tmdb_ids": [], "titulos": []}
+
+    now = _t.time()
+    cached = _PLAT_CACHE.get(chave)
+    if cached and (now - cached["ts"]) < 21600:
+        return cached["data"]
+
+    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    if not tmdb_key:
+        return {"ok": False, "erro": "TMDB_API_KEY ausente", "itens": [], "tmdb_ids": [], "titulos": []}
+
+    urls = []
+    for pg in range(1, 6):
+        urls.append((False, f"https://api.themoviedb.org/3/discover/movie?api_key={tmdb_key}&language=pt-BR&watch_region=BR&with_watch_providers={prov}&sort_by=popularity.desc&page={pg}"))
+        urls.append((True, f"https://api.themoviedb.org/3/discover/tv?api_key={tmdb_key}&language=pt-BR&watch_region=BR&with_watch_providers={prov}&sort_by=popularity.desc&page={pg}"))
+    for pg in range(1, 3):
+        urls.append((False, f"https://api.themoviedb.org/3/discover/movie?api_key={tmdb_key}&language=pt-BR&watch_region=BR&with_watch_providers={prov}&sort_by=primary_release_date.desc&vote_count.gte=15&page={pg}"))
+        urls.append((True, f"https://api.themoviedb.org/3/discover/tv?api_key={tmdb_key}&language=pt-BR&watch_region=BR&with_watch_providers={prov}&sort_by=first_air_date.desc&vote_count.gte=15&page={pg}"))
+
+    vistos = set()
+    itens = []
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        async def _get(eh_s, u):
+            try:
+                r = await client.get(u)
+                if r.status_code == 200:
+                    return eh_s, r.json().get("results") or []
+            except Exception:
+                pass
+            return eh_s, []
+
+        res_list = await _a.gather(*[_get(s, u) for s, u in urls])
+        for eh_s, rows in res_list:
+            for it in rows:
+                tid = it.get("id")
+                if not tid:
+                    continue
+                k_dup = (int(tid), eh_s)
+                if k_dup in vistos:
+                    continue
+                vistos.add(k_dup)
+                tit = (it.get("name") if eh_s else it.get("title")) or ""
+                orig = (it.get("original_name") if eh_s else it.get("original_title")) or ""
+                dt = (it.get("first_air_date") if eh_s else it.get("release_date")) or ""
+                ano = int(dt[:4]) if len(dt) >= 4 and dt[:4].isdigit() else 0
+                pop = float(it.get("popularity") or 0.0)
+                itens.append({
+                    "tmdb_id": int(tid),
+                    "titulo": tit.strip(),
+                    "titulo_original": orig.strip(),
+                    "is_serie": eh_s,
+                    "ano": ano,
+                    "popularidade": pop,
+                })
+
+    itens.sort(key=lambda x: (x["ano"], x["popularidade"]), reverse=True)
+    data = {
+        "ok": True,
+        "plataforma": chave,
+        "total": len(itens),
+        "tmdb_ids": [x["tmdb_id"] for x in itens],
+        "titulos": [x["titulo"] for x in itens if x["titulo"]],
+        "itens": itens[:240],
+    }
+    _PLAT_CACHE[chave] = {"ts": now, "data": data}
+    return data

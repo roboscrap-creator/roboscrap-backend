@@ -1,5 +1,5 @@
 # PASSAGEM DE BASTAO — roboscrap-backend
-Gerado em: 2026-12-03 21:54:06
+Gerado em: 2026-12-04 11:02:56
 
 # MANUAL DE CONTINUIDADE PARA A GEMINI — RoboScrap Backend (FastAPI no Render)
 
@@ -44,6 +44,7 @@ Gerado em: 2026-12-03 21:54:06
 - `main.py` -> `[BLINDADO - REFRESH MAT VIEW AUTOMATICO]`
 - `main.py` -> `[BLINDADO - REFRESH VIEW AGRUPADA]`
 - `main.py` -> `[BLINDADO - TENDENCIAS TMDB HOJE SEMANA AUTO EM BREVE]`
+- `main.py` -> `[BLINDADO - TMDB PLATAFORMAS OFICIAL BR CACHE 6H]`
 
 ## Regressoes Proibidas (NUNCA REINTRODUZIR)
 
@@ -51,6 +52,7 @@ Gerado em: 2026-12-03 21:54:06
 
 ## Ultimos 12 Commits
 ```
+f894775 feat(m3u): sync de listas fixas via proxy VPS OVH (anti-403)
 e67b105 fix(m3u): adicionar headers VLC/TiviMate/Chrome Android anti-403 nas listas fixas
 01092aa feat(backend): Bloco 34 - endpoint /catalog/refresh-mat para atualizar view materializada
 1f7353e feat(tmdb): tendencias Hoje/Semana + auto-cadastro Em Breve no Supabase
@@ -62,6 +64,5 @@ a07f57d chore: semaforo de enriquecimento, root route e filtro de colunas
 428f7a6 fix: enfileirar sync de listas fixas para worker sem bloqueio de IP
 4b5bd7f fix: rotacionar User-Agent e tentar HTTP/HTTPS contra 403 em listas M3U
 a249b62 feat: listas M3U fixas com motor automatico 500 em 500 e agendador diario
-1dc8d18 feat: cruzamento EPG IPTV + FutebolNaTV para canal exato dos jogos
 ```
 
