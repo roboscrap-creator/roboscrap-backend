@@ -1,5 +1,5 @@
 # PASSAGEM DE BASTAO — roboscrap-backend
-Gerado em: 2026-12-03 20:59:05
+Gerado em: 2026-12-03 21:54:06
 
 # MANUAL DE CONTINUIDADE PARA A GEMINI — RoboScrap Backend (FastAPI no Render)
 
@@ -51,6 +51,7 @@ Gerado em: 2026-12-03 20:59:05
 
 ## Ultimos 12 Commits
 ```
+e67b105 fix(m3u): adicionar headers VLC/TiviMate/Chrome Android anti-403 nas listas fixas
 01092aa feat(backend): Bloco 34 - endpoint /catalog/refresh-mat para atualizar view materializada
 1f7353e feat(tmdb): tendencias Hoje/Semana + auto-cadastro Em Breve no Supabase
 6838724 fix(epg): EPG dia todo rigoroso + blindagem irrevogavel HMAC + manual Gemini
@@ -62,6 +63,5 @@ a07f57d chore: semaforo de enriquecimento, root route e filtro de colunas
 4b5bd7f fix: rotacionar User-Agent e tentar HTTP/HTTPS contra 403 em listas M3U
 a249b62 feat: listas M3U fixas com motor automatico 500 em 500 e agendador diario
 1dc8d18 feat: cruzamento EPG IPTV + FutebolNaTV para canal exato dos jogos
-ee4955e fix: corrige aspas no regex gamecard
 ```
 

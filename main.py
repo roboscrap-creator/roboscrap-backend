@@ -2475,13 +2475,21 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
             urls_teste = [url]
             if url.lower().startswith("https://"):
                 urls_teste.append("http://" + url[8:])
+            _px_base = (os.getenv("M3U_PROXY_URL", "") or "").rstrip("/")
+            _px_tok = os.getenv("M3U_PROXY_TOKEN", "")
+            if _px_base and _px_tok:
+                from urllib.parse import quote as _urlquote
+                urls_teste.insert(0, _px_base + "/m3u-proxy?url=" + _urlquote(url, safe=""))
 
             conectou = False
             ultimo_erro = None
             for u_try in urls_teste:
                 for h_try in tentativas_headers:
                     try:
-                        async with client.stream("GET", u_try, headers=h_try) as resp:
+                        _h_req = dict(h_try)
+                        if _px_base and u_try.startswith(_px_base + "/m3u-proxy"):
+                            _h_req["X-Proxy-Token"] = _px_tok
+                        async with client.stream("GET", u_try, headers=_h_req) as resp:
                             if resp.status_code == 403:
                                 ultimo_erro = f"403 Forbidden ({h_try['User-Agent']})"
                                 continue
