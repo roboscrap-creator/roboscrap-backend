@@ -3261,3 +3261,41 @@ async def admin_excluir_usuario(uid: str):
             headers=sb_headers(sb_key),
         )
         return {"ok": r.status_code in (200, 204)}
+
+@app.get("/tmdb/corrigir-anos")
+async def tmdb_corrigir_anos(background_tasks: BackgroundTasks, limite: int = 2000):
+    sb=os.getenv("SUPABASE_SERVICE_KEY","").strip(); tk=(os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not sb or not tk: raise HTTPException(500,"Chaves ausentes")
+    async def _wk():
+        sem=_tb_asyncio.Semaphore(6)
+        async with httpx.AsyncClient(timeout=15.0,follow_redirects=True) as cl:
+            rows=[]
+            for off in range(0,limite,500):
+                r=await cl.get(f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,tmdb_id,titulo,categoria&ano=eq.2026&categoria=neq.TV%20Ao%20Vivo&limit=500&offset={off}",headers=sb_headers(sb))
+                if r.status_code not in (200,206): break
+                lt=r.json() or []; rows.extend(lt)
+                if len(lt)<500: break
+            async def _fx(row):
+                async with sem:
+                    tit=(row.get("titulo") or "").strip(); mt="tv" if any(x in (row.get("categoria") or "").lower() for x in ("serie","série","anime")) else "movie"; tid=row.get("tmdb_id")
+                    try:
+                        if not tid:
+                            q=re.sub(r'\([^)]*\)|\[[^\]]*\]','',tit).strip()
+                            rs=await cl.get(f"https://api.themoviedb.org/3/search/{mt}",params={"api_key":tk,"language":"pt-BR","query":q})
+                            res=(rs.json().get("results") or []) if rs.status_code==200 else []
+                            if res: tid=res[0].get("id")
+                        if tid:
+                            rd=await cl.get(f"https://api.themoviedb.org/3/{mt}/{tid}",params={"api_key":tk,"language":"pt-BR"})
+                            if rd.status_code==200:
+                                d=rd.json(); dt=(d.get("release_date") or d.get("first_air_date") or "")[:4]; pt={"tmdb_id":tid}
+                                if dt.isdigit(): pt["ano"]=dt
+                                if d.get("vote_average"): pt["nota_imdb"]=round(float(d["vote_average"]),1)
+                                if d.get("overview"): pt["sinopse"]=d["overview"]
+                                if d.get("genres"): pt["genero"]=", ".join(g["name"] for g in d["genres"][:3])
+                                await cl.patch(f"{SUPABASE_URL}/rest/v1/catalogo_midia?id=eq.{row['id']}",headers=sb_headers(sb),json=pt)
+                    except Exception: pass
+            await _tb_asyncio.gather(*[_fx(r) for r in rows])
+            try: await _aud_refresh_view(cl,SUPABASE_URL,sb_headers(sb))
+            except Exception: pass
+    background_tasks.add_task(_wk)
+    return {"ok":True,"msg":f"Corrigindo ate {limite} titulos"}
