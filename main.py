@@ -3299,3 +3299,19 @@ async def tmdb_corrigir_anos(background_tasks: BackgroundTasks, limite: int = 20
             except Exception: pass
     background_tasks.add_task(_wk)
     return {"ok":True,"msg":f"Corrigindo ate {limite} titulos"}
+
+# [BLINDADO - AUTO SYNC NUVEM IMDB TMDB 6H]
+@app.on_event("startup")
+async def _iniciar_auto_sync_nuvem():
+    async def _loop_6h():
+        await _tb_asyncio.sleep(30)
+        port = os.getenv("PORT", "10000")
+        while True:
+            try:
+                try: await tmdb_sync_tendencias()
+                except Exception: pass
+                async with httpx.AsyncClient(timeout=20.0) as cl:
+                    await cl.get(f"http://127.0.0.1:{port}/tmdb/corrigir-anos?limite=3000")
+            except Exception: pass
+            await _tb_asyncio.sleep(21600)
+    _tb_asyncio.create_task(_loop_6h())
