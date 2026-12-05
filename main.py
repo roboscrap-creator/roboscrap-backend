@@ -3206,6 +3206,7 @@ async def admin_salvar_usuario(dados: dict):
             json=payload,
         )
         if r.status_code in (200, 201):
+            _asyncio.create_task(_indexar_listas_usuario_bg(codigo, True))
             return {"ok": True, "usuario": r.json()}
         return {"ok": False, "erro": r.text[:250]}
 
@@ -3315,3 +3316,74 @@ async def _iniciar_auto_sync_nuvem():
             except Exception: pass
             await _tb_asyncio.sleep(21600)
     _tb_asyncio.create_task(_loop_6h())
+
+
+# [BLINDADO - INDEXADOR NUVEM LISTAS USUARIO]
+_USR_SYNC_RUN=set()
+def _norm_usr_tit(t:str)->str:
+    s=(t or "").lower()
+    for a,b in (("á","a"),("à","a"),("â","a"),("ã","a"),("é","e"),("ê","e"),("í","i"),("ó","o"),("ô","o"),("õ","o"),("ú","u"),("ç","c")): s=s.replace(a,b)
+    s=re.sub(r"^\[.*?\]\s*|^\(.*?\)\s*|^.*?\|\s*","",s)
+    s=re.sub(r"\b(19|20)\d{2}\b|\b(fhd|uhd|4k|hd|sd|h265|hevc)\b","",s,flags=re.I)
+    return re.sub(r"[^a-z0-9]","",s)
+
+async def _usr_flush(cl,sb,batch):
+    if batch:
+        await cl.post(f"{SUPABASE_URL}/rest/v1/fontes_usuarios",headers={**sb_headers(sb),"Prefer":"return=minimal"},json=batch,timeout=25.0)
+        batch.clear()
+
+async def _usr_stream_lista(cl,sb,cod,lid,url):
+    hdrs=[{"User-Agent":"VLC/3.0.20 LibVLC/3.0.20"},{"User-Agent":"TiviMate/4.7.0 (Linux; Android 12)"},{"User-Agent":"IPTVSmartersPlayer"}]
+    batch=[]; tit=""; cat=""; logo=""
+    for ut in ([url]+(["http://"+url[8:]] if url.lower().startswith("https://") else [])):
+        for h in hdrs:
+            try:
+                async with cl.stream("GET",ut,headers=h,timeout=45.0) as rp:
+                    if rp.status_code!=200: continue
+                    async for ln in rp.aiter_lines():
+                        l=ln.strip()
+                        if l.startswith("#EXTINF"):
+                            tit=l.split(",")[-1].strip() if "," in l else ""
+                            cat=_extrair_attr_m3u(l,"group-title"); logo=_extrair_attr_m3u(l,"tvg-logo")
+                        elif l and not l.startswith("#") and (l.startswith("http") or l.lower().startswith("magnet:?")):
+                            if tit and not eh_conteudo_adulto(tit,cat,l):
+                                tb,tp,ep=_extrair_serie_ep_m3u(tit); tn=_norm_usr_tit(tb)
+                                if len(tn)>=2: batch.append({"codigo_acesso":cod,"lista_id":lid,"titulo":tit[:240],"titulo_norm":tn[:180],"categoria":cat[:80],"temporada":tp,"episodio":ep,"url_stream":l,"logo":logo[:300]})
+                            tit=""
+                            if len(batch)>=400: await _usr_flush(cl,sb,batch)
+                    await _usr_flush(cl,sb,batch)
+                    return
+            except Exception: pass
+
+async def _indexar_listas_usuario_bg(codigo:str,forcar:bool=False):
+    cod=(codigo or "").strip().upper(); sb=os.getenv("SUPABASE_SERVICE_KEY","").strip()
+    if not cod or not sb or cod in _USR_SYNC_RUN: return
+    _USR_SYNC_RUN.add(cod)
+    try:
+        async with httpx.AsyncClient(follow_redirects=True,timeout=None) as cl:
+            if not forcar:
+                rc=await cl.get(f"{SUPABASE_URL}/rest/v1/fontes_usuarios?select=id&codigo_acesso=eq.{cod}&limit=1",headers=sb_headers(sb),timeout=10.0)
+                if rc.status_code==200 and rc.json(): return
+            ru=await cl.get(f"{SUPABASE_URL}/rest/v1/usuarios_acesso?select=listas&codigo_acesso=eq.{cod}&limit=1",headers=sb_headers(sb),timeout=10.0)
+            rows=ru.json() if ru.status_code==200 else []
+            ativas=[x for x in ((rows[0].get("listas") or []) if rows else []) if isinstance(x,dict) and x.get("ativa",True) and str(x.get("url") or "").strip()]
+            await cl.delete(f"{SUPABASE_URL}/rest/v1/fontes_usuarios?codigo_acesso=eq.{cod}",headers=sb_headers(sb),timeout=20.0)
+            for li in ativas: await _usr_stream_lista(cl,sb,cod,str(li.get("id") or "l1"),str(li.get("url") or "").strip())
+    except Exception: pass
+    finally: _USR_SYNC_RUN.discard(cod)
+
+@app.post("/acesso/sincronizar")
+async def acesso_sincronizar(dados:dict,background_tasks:BackgroundTasks):
+    cod=str(dados.get("codigo") or "").strip().upper(); forcar=bool(dados.get("forcar",False)); sb=os.getenv("SUPABASE_SERVICE_KEY","").strip()
+    if not cod or not sb: return {"ok":False,"total":0,"indexando":False}
+    tot=0
+    async with httpx.AsyncClient(timeout=10.0) as cl:
+        r=await cl.get(f"{SUPABASE_URL}/rest/v1/fontes_usuarios?select=id&codigo_acesso=eq.{cod}",headers={**sb_headers(sb),"Prefer":"count=exact","Range":"0-0"})
+        cr=r.headers.get("content-range","0/0")
+        if "/" in cr:
+            try: tot=int(cr.split("/")[-1])
+            except Exception: pass
+    if forcar or tot==0:
+        background_tasks.add_task(_indexar_listas_usuario_bg,cod,forcar)
+        return {"ok":True,"total":tot,"indexando":True}
+    return {"ok":True,"total":tot,"indexando":cod in _USR_SYNC_RUN}
