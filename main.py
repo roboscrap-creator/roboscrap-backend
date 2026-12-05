@@ -3174,12 +3174,25 @@ async def admin_salvar_usuario(dados: dict):
     expira = None
     if tipo == "12h":
         expira = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=12)).isoformat()
+    # [BLINDADO - MULTIPLAS LISTAS POR USUARIO] Suporta 1 ou mais listas individuais (ativa/pausada) por usuario.
+    listas_raw = dados.get("listas")
+    listas_norm = []
+    if isinstance(listas_raw, list):
+        for idx, it in enumerate(listas_raw):
+            if isinstance(it, dict) and str(it.get("url") or "").strip():
+                listas_norm.append({
+                    "id": str(it.get("id") or f"l_{idx+1}"),
+                    "nome": str(it.get("nome") or f"Lista {idx+1}").strip(),
+                    "url": str(it.get("url") or "").strip(),
+                    "ativa": bool(it.get("ativa", True)),
+                })
     payload = {
         "nome": nome,
         "codigo_acesso": codigo,
         "lista_usuario": str(dados.get("lista_usuario") or "").strip(),
         "lista_senha": str(dados.get("lista_senha") or "").strip(),
         "lista_host": str(dados.get("lista_host") or "").strip(),
+        "listas": listas_norm,
         "tipo_liberacao": tipo,
         "ativo": bool(dados.get("ativo", True)),
         "expira_em": expira,
@@ -3214,6 +3227,19 @@ async def admin_acao_usuario(uid: str, dados: dict):
         patch = {"ativo": True, "tipo_liberacao": "total", "expira_em": None}
     elif acao == "alternar_ativo":
         patch = {"ativo": bool(dados.get("ativo", True))}
+    elif acao == "atualizar_listas":
+        listas_raw = dados.get("listas") or []
+        listas_norm = []
+        if isinstance(listas_raw, list):
+            for idx, it in enumerate(listas_raw):
+                if isinstance(it, dict) and str(it.get("url") or "").strip():
+                    listas_norm.append({
+                        "id": str(it.get("id") or f"l_{idx+1}"),
+                        "nome": str(it.get("nome") or f"Lista {idx+1}").strip(),
+                        "url": str(it.get("url") or "").strip(),
+                        "ativa": bool(it.get("ativa", True)),
+                    })
+        patch = {"listas": listas_norm}
     else:
         return {"ok": False, "erro": "Acao invalida"}
     async with httpx.AsyncClient(timeout=10.0) as client:

@@ -1,5 +1,5 @@
 # PASSAGEM DE BASTAO — roboscrap-backend
-Gerado em: 2026-12-04 18:09:02
+Gerado em: 2026-12-04 23:39:11
 
 # MANUAL DE CONTINUIDADE PARA A GEMINI — RoboScrap Backend (FastAPI no Render)
 
@@ -42,6 +42,7 @@ Gerado em: 2026-12-04 18:09:02
 - `main.py` -> `[BLINDADO - ADMIN USUARIOS 12H E TOTAL]`
 - `main.py` -> `[BLINDADO - EPG DIA TODO RIGOROSO]`
 - `main.py` -> `[BLINDADO - HEADERS ANTI 403 M3U]`
+- `main.py` -> `[BLINDADO - MULTIPLAS LISTAS POR USUARIO]`
 - `main.py` -> `[BLINDADO - REFRESH MAT VIEW AUTOMATICO]`
 - `main.py` -> `[BLINDADO - REFRESH VIEW AGRUPADA]`
 - `main.py` -> `[BLINDADO - TENDENCIAS TMDB HOJE SEMANA AUTO EM BREVE]`
@@ -53,6 +54,8 @@ Gerado em: 2026-12-04 18:09:02
 
 ## Ultimos 12 Commits
 ```
+ef6840a fix(backend): travar fastapi==0.115.12 para corrigir erro 500 de telemetria no Render
+e41db7e feat(admin): Bloco 42 - endpoints /admin/usuarios com liberacao 12h ou total
 d6af032 feat(tmdb): Bloco 40 - endpoint /tmdb/plataforma/{slug} com 240 titulos BR e lancamentos no topo
 f894775 feat(m3u): sync de listas fixas via proxy VPS OVH (anti-403)
 e67b105 fix(m3u): adicionar headers VLC/TiviMate/Chrome Android anti-403 nas listas fixas
@@ -63,7 +66,5 @@ e67b105 fix(m3u): adicionar headers VLC/TiviMate/Chrome Android anti-403 nas lis
 efed64a feat: auditoria continua madrugada 02h-06h
 a07f57d chore: semaforo de enriquecimento, root route e filtro de colunas
 670b027 feat: enriquecimento pre-catalogo, lotes e deduplicacao nas listas fixas
-428f7a6 fix: enfileirar sync de listas fixas para worker sem bloqueio de IP
-4b5bd7f fix: rotacionar User-Agent e tentar HTTP/HTTPS contra 403 em listas M3U
 ```
 
