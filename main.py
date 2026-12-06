@@ -1934,6 +1934,27 @@ async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient, forcar: bool 
         )
         rows = (r.json() or []) if r.status_code == 200 else []
         import glob as _glb, sqlite3 as _sqe
+        # [BLINDADO - EPG XTREAM STREAM ID POR M3U]
+        try:
+            _ru=await client.get(f"{SUPABASE_URL}/rest/v1/usuarios_acesso?ativo=eq.true&select=listas&limit=5",headers=sb_headers(sb_key),timeout=6.0)
+            if _ru.status_code==200:
+                _va=set()
+                for _u in (_ru.json() or []):
+                    for _l in (_u.get("listas") or []):
+                        _um=str((_l or {}).get("url") or "").strip() if isinstance(_l,dict) else ""
+                        if not _um: continue
+                        _pu=urlparse(_um);_qs=urllib.parse.parse_qs(_pu.query);_un=(_qs.get("username") or [""])[0];_pw=(_qs.get("password") or [""])[0]
+                        if _pu.netloc and _un and _pw and (_pu.netloc,_un) not in _va:
+                            _va.add((_pu.netloc,_un))
+                            try:
+                                _rls=await client.get(f"{_pu.scheme}://{_pu.netloc}/player_api.php?username={urllib.parse.quote(_un)}&password={urllib.parse.quote(_pw)}&action=get_live_streams",timeout=8.0)
+                                if _rls.status_code==200:
+                                    for _st in (_rls.json() or []):
+                                        _nm=str(_st.get("name") or "");_sid=_st.get("stream_id")
+                                        if _sid and any(k in _nm.lower() for k in ("espn","sportv","premiere","caze","cazé","tnt","combate","paramount","band","disney","prime")):
+                                            rows.append({"titulo":_nm,"url_stream":f"{_pu.scheme}://{_pu.netloc}/live/{_un}/{_pw}/{_sid}.ts"})
+                            except Exception: pass
+        except Exception: pass
         for _dbp in _glb.glob("/tmp/usr_m3u_*.db")[:3]:
             try:
                 _cn = _sqe.connect(_dbp)
