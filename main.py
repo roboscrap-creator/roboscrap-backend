@@ -621,7 +621,7 @@ async def processar_importacao_m3u(req: ImportarM3URequest):
                 "banner_url": meta.get("banner_url", ""),
                 "sinopse": meta.get("sinopse", ""),
                 "genero": meta.get("genero") or "Ação, Aventura",
-                "ano": meta.get("ano", 2026),
+                "ano": meta.get("ano"),
                 "nota_imdb": meta.get("nota_imdb"),
                 "resolucao": item["resolucao"],
                 "tipo_audio": item["tipo_audio"],
@@ -843,7 +843,7 @@ async def _processar_lote_bg(req: LoteInteligenteReq):
                     "banner_url": meta.get("banner_url") or "",
                     "sinopse": meta.get("sinopse") or "",
                     "genero": meta.get("genero") or "Ação, Aventura",
-                    "ano": meta.get("ano") or 2026,
+                    "ano": meta.get("ano") or None,
                     "aprovado": aprovado_auto,
                     "link_ativo": True,
                 }
@@ -1647,7 +1647,7 @@ async def processar_pedidos_pendentes(background_tasks: BackgroundTasks, limite:
                                 "banner_url": meta.get("banner_url", ""),
                                 "sinopse": meta.get("sinopse", ""),
                                 "genero": meta.get("genero") or "Ação, Aventura",
-                                "ano": meta.get("ano") or 2026,
+                                "ano": meta.get("ano") or None,
                                 "nota_imdb": meta.get("nota_imdb"),
                                 "aprovado": True,
                                 "link_ativo": True,
@@ -2191,6 +2191,10 @@ async def sports_jogos_do_dia(forcar: bool = False):
                             if names:
                                 emissora = str(names[0])
                         emissora = _casar_emissora_fntv(t_casa, t_fora, emissora)
+                        if not emissora:
+                            _lg_map = {"champions": "TNT / Max", "libertadores": "ESPN / Globo", "sul-americana": "ESPN / SBT", "brasileirao": "Premiere / SporTV", "copa do brasil": "Premiere / SporTV", "premier": "ESPN / Disney+", "la liga": "ESPN / Disney+", "serie a": "ESPN / Disney+", "bundesliga": "SporTV / CazéTV", "ligue 1": "CazéTV", "nba": "ESPN / Prime Video"}
+                            _nl = nome_liga.lower()
+                            emissora = next((v for k, v in _lg_map.items() if k in _nl), "ESPN")
                         canal_epg = _casar_canal_epg(t_casa, t_fora, str(ev.get("date") or ""), emissora)
                         out.append({
                             "id": str(ev.get("id") or f"{slug}_{t_casa}_{t_fora}"),
@@ -2458,7 +2462,7 @@ async def _montar_item_enriquecido(client: httpx.AsyncClient, titulo: str, grupo
 
     genero_final = (meta.get("genero") or genero_inicial or ("Canal de TV" if cat in ("TV ao Vivo", "TV Ao Vivo") else ("Esportes" if cat == "Esportes" else "Geral")))[:100]
     ano_raw = meta.get("ano")
-    ano_final = int(ano_raw) if ano_raw and str(ano_raw).isdigit() else 2026
+    ano_final = int(ano_raw) if ano_raw and str(ano_raw).isdigit() else None
 
     return {
         "titulo": titulo_final,
