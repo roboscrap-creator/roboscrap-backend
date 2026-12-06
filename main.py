@@ -1928,13 +1928,19 @@ async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient, forcar: bool 
             "titulo.ilike.*max*", "titulo.ilike.*prime*",
         ])
         r = await client.get(
-            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,url_stream&link_ativo=eq.true&or=({filtro_or})&limit=120",
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,url_stream&link_ativo=eq.true&categoria=ilike.*tv*&or=({filtro_or})&limit=80",
             headers=sb_headers(sb_key),
             timeout=10.0,
         )
-        if r.status_code != 200:
-            return []
-        rows = r.json() or []
+        rows = (r.json() or []) if r.status_code == 200 else []
+        import glob as _glb, sqlite3 as _sqe
+        for _dbp in _glb.glob("/tmp/usr_m3u_*.db")[:3]:
+            try:
+                _cn = _sqe.connect(_dbp)
+                _qr = _cn.execute("SELECT titulo,url_stream FROM fontes WHERE categoria='TV Ao Vivo' AND (titulo_norm LIKE '%espn%' OR titulo_norm LIKE '%sportv%' OR titulo_norm LIKE '%premiere%' OR titulo_norm LIKE '%combate%' OR titulo_norm LIKE '%caze%' OR titulo_norm LIKE '%tnt%') LIMIT 60").fetchall()
+                _cn.close()
+                for _t,_u in _qr: rows.append({"titulo":_t,"url_stream":_u})
+            except Exception: pass
     except Exception:
         return []
 
