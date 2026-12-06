@@ -2357,7 +2357,40 @@ async def _refresh_view_agrupada(client, sb_key: str):
     except Exception:
         pass
 
+async def _filtrar_lote_ineditos(client, lote: list, sb_key: str) -> list:
+    if not lote:
+        return []
+    tids = list({str(r["tmdb_id"]) for r in lote if r.get("tmdb_id")})
+    tits = list({str(r.get("titulo") or "").strip() for r in lote if str(r.get("titulo") or "").strip()})
+    ex_tid, ex_tit = set(), set()
+    for i in range(0, len(tids), 40):
+        try:
+            q = ",".join(tids[i:i+40])
+            r = await client.get(f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=tmdb_id,temporada,episodio&tmdb_id=in.({q})", headers=sb_headers(sb_key), timeout=10.0)
+            if r.status_code == 200:
+                for x in r.json(): ex_tid.add((str(x.get("tmdb_id")), x.get("temporada"), x.get("episodio")))
+        except Exception: pass
+    for i in range(0, len(tits), 20):
+        try:
+            q = ",".join('"' + t.replace('"', "") + '"' for t in tits[i:i+20])
+            r = await client.get(f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,temporada,episodio&titulo=in.({q})", headers=sb_headers(sb_key), timeout=10.0)
+            if r.status_code == 200:
+                for x in r.json(): ex_tit.add((str(x.get("titulo") or "").strip().lower(), x.get("temporada"), x.get("episodio")))
+        except Exception: pass
+    novos = []
+    for row in lote:
+        tid = row.get("tmdb_id")
+        tit = str(row.get("titulo") or "").strip().lower()
+        epk = (row.get("temporada"), row.get("episodio"))
+        if (tid and (str(tid), *epk) in ex_tid) or (tit and (tit, *epk) in ex_tit):
+            continue
+        if tid: ex_tid.add((str(tid), *epk))
+        if tit: ex_tit.add((tit, *epk))
+        novos.append(row)
+    return novos
+
 async def _enviar_lote_supabase(client, lote: list, sb_key: str):
+    lote = await _filtrar_lote_ineditos(client, lote, sb_key)
     if not lote:
         return 0
     headers = dict(sb_headers(sb_key))
