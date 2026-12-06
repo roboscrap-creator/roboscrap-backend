@@ -3411,7 +3411,10 @@ async def _usr_stream_sq3(cl,cn,url):
                         elif l and not l.startswith("#") and (l.startswith("http") or l.lower().startswith("magnet:?")):
                             if tit and not eh_conteudo_adulto(tit,cat,l):
                                 tb,tp,ep=_extrair_serie_ep_m3u(tit); tn=_norm_usr_tit(tb)
-                                if len(tn)>=2: batch.append((tit[:240],tn[:180],cat[:80],tp,ep,l,logo[:300]))
+                                lu=l.lower();cl_l=(cat or "").lower()
+                                vod=tp is not None or ep is not None or any(x in lu for x in (".mp4",".mkv",".avi","/movie/","/series/","magnet:?")) or any(x in cl_l for x in ("filme","movie","serie","série","novela","anime"))
+                                cdb="TV Ao Vivo" if not vod else (cat[:80] or "VOD")
+                                if len(tn)>=2: batch.append((tit[:240],tn[:180],cdb,tp,ep,l,logo[:300]))
                             tit=""
                             if len(batch)>=2000: cn.executemany("INSERT INTO fontes VALUES(?,?,?,?,?,?,?)",batch); batch.clear()
                     if batch: cn.executemany("INSERT INTO fontes VALUES(?,?,?,?,?,?,?)",batch); batch.clear()
@@ -3479,9 +3482,10 @@ async def acesso_buscar(dados:dict,background_tasks:BackgroundTasks):
     if not os.path.exists(dbp):
         background_tasks.add_task(_indexar_listas_usuario_bg,cod,False)
         return []
+    # [BLINDADO - BUSCA TV NUVEM SEM TRAVA CATEGORIA]
     cn=_sq3.connect(dbp)
-    if is_tv and len(tn)>=3: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE categoria='TV Ao Vivo' AND (titulo_norm=? OR titulo_norm LIKE ?) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,f"%{tn}%",tn)).fetchall()
-    elif is_tv: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE categoria='TV Ao Vivo' AND (titulo_norm=? OR titulo_norm LIKE ?) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,f"{tn}%",tn)).fetchall()
-    else: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE categoria!='TV Ao Vivo' AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,tn,f"%{tn}%",tn)).fetchall()
+    _tv="(categoria='TV Ao Vivo' OR (temporada IS NULL AND episodio IS NULL AND lower(url_stream) NOT LIKE '%.mp4%' AND lower(url_stream) NOT LIKE '%.mkv%' AND lower(url_stream) NOT LIKE '%/movie/%' AND lower(url_stream) NOT LIKE '%/series/%' AND lower(categoria) NOT LIKE '%filme%' AND lower(categoria) NOT LIKE '%movie%' AND lower(categoria) NOT LIKE '%serie%'))"
+    if is_tv: rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE {_tv} AND (titulo_norm=? OR titulo_norm LIKE ?) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,f"%{tn}%" if len(tn)>=3 else f"{tn}%",tn)).fetchall()
+    else: rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE NOT {_tv} AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,tn,f"%{tn}%",tn)).fetchall()
     cn.close()
     return [{"titulo":r[0],"categoria":r[1],"temporada":r[2],"episodio":r[3],"url_stream":r[4],"logo":r[5]} for r in rows]
