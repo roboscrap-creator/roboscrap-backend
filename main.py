@@ -2486,6 +2486,22 @@ async def _montar_item_enriquecido(client: httpx.AsyncClient, titulo: str, grupo
         "link_ativo": True,
     }
 
+# [BLINDADO - SYNC DELTA LEVE LANCAMENTOS]
+async def _carregar_chaves_existentes(cl,sk):
+ ex=set()
+ for off in range(0,60000,1000):
+  try:
+   r=await cl.get(f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,temporada,episodio&limit=1000&offset={off}",headers=sb_headers(sk),timeout=12.0)
+   if r.status_code not in (200,206):break
+   rw=r.json() or []
+   for x in rw:
+    t=str(x.get("titulo") or "").strip().lower()
+    if t:ex.add((t,x.get("temporada"),x.get("episodio")))
+   if len(rw)<1000:break
+   await _asyncio.sleep(0.05)
+  except Exception:break
+ return ex
+
 async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
     if lista_id in _sync_em_execucao:
         return
@@ -2499,13 +2515,12 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
     total_salvo = 0
     lote = []
     vistas_na_sessao = set()
+    chaves_ex = set()
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=None) as client:
         try:
-            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
-                "rodando": True,
-                "status_texto": "Conectando na lista M3U e preparando enriquecimento...",
-            })
+            chaves_ex = await _carregar_chaves_existentes(client, sb_key)
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {"rodando": True, "status_texto": f"Delta leve: {len(chaves_ex)} ja no catalogo..."})
 
             meta_atual = None
             # [BLINDADO - HEADERS ANTI 403 M3U] Multiplos User-Agents de players IPTV + Chrome completo contra bloqueio 403.
@@ -2567,19 +2582,19 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
                                     if eh_conteudo_adulto(titulo, grupo, url_norm):
                                         continue
 
-                                    item_doc = await _montar_item_enriquecido(client, titulo, grupo, logo, url_norm, tmdb_key)
-                                    lote.append(item_doc)
                                     total_lido += 1
-
-                                    if len(lote) >= 150:
-                                        salvos_now = await _enviar_lote_supabase(client, lote, sb_key)
-                                        total_salvo += salvos_now
+                                    tb, tp, ep = _extrair_serie_ep_m3u(titulo)
+                                    ck = (tb.strip().lower(), tp, ep)
+                                    if ck in chaves_ex:
+                                        if total_lido % 2500 == 0: await _atualizar_status_lista_fixa(client, lista_id, sb_key, {"total_lido": total_lido, "status_texto": f"Varrendo novidades: {total_lido} ({total_salvo} novos)"})
+                                        continue
+                                    chaves_ex.add(ck)
+                                    lote.append(await _montar_item_enriquecido(client, titulo, grupo, logo, url_norm, tmdb_key))
+                                    if len(lote) >= 100:
+                                        total_salvo += await _enviar_lote_supabase(client, lote, sb_key)
                                         lote.clear()
-                                        await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
-                                            "total_lido": total_lido,
-                                            "status_texto": f"Enriquecendo e salvando em lotes... {total_lido} lidos ({total_salvo} no lote)",
-                                        })
-                                        await _asyncio.sleep(0.4)
+                                        await _atualizar_status_lista_fixa(client, lista_id, sb_key, {"total_lido": total_lido, "status_texto": f"Novidades: {total_lido} ({total_salvo} novos)"})
+                                        await _asyncio.sleep(0.8)
                         if conectou:
                             break
                     except Exception as ex:
@@ -3376,8 +3391,7 @@ async def _iniciar_auto_sync_nuvem():
             try:
                 try: await tmdb_sync_tendencias()
                 except Exception: pass
-                async with httpx.AsyncClient(timeout=20.0) as cl:
-                    await cl.get(f"http://127.0.0.1:{port}/tmdb/corrigir-anos?limite=3000")
+                pass
             except Exception: pass
             await _tb_asyncio.sleep(21600)
     _tb_asyncio.create_task(_loop_6h())
