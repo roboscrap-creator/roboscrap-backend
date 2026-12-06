@@ -3298,6 +3298,7 @@ async def admin_salvar_usuario(dados: dict):
         "tipo_liberacao": tipo,
         "ativo": bool(dados.get("ativo", True)),
         "expira_em": expira,
+        "max_dispositivos": max(1, min(3, int(dados.get("max_dispositivos") or 1))),
     }
     hdr = dict(sb_headers(sb_key))
     hdr["Prefer"] = "resolution=merge-duplicates,return=representation"
@@ -3330,6 +3331,11 @@ async def admin_acao_usuario(uid: str, dados: dict):
         patch = {"ativo": True, "tipo_liberacao": "total", "expira_em": None}
     elif acao == "alternar_ativo":
         patch = {"ativo": bool(dados.get("ativo", True))}
+    elif acao == "definir_limite":
+        # [BLINDADO - LIMITE ATE 3 APPS POR USUARIO]
+        patch = {"max_dispositivos": max(1, min(3, int(dados.get("max_dispositivos") or 1)))}
+    elif acao == "limpar_dispositivos":
+        patch = {"dispositivos": []}
     elif acao == "atualizar_listas":
         listas_raw = dados.get("listas") or []
         listas_norm = []
