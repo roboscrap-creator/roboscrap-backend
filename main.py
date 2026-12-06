@@ -3408,6 +3408,45 @@ async def _usr_stream_sq3(cl,cn,url):
                     return
             except Exception: pass
 
+async def _indexar_listas_usuario_bg(cod: str, forcar: bool = False):
+    cod = (cod or "").strip().upper()
+    if not cod or cod in _USR_SYNC_RUN:
+        return
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip() or SUPABASE_KEY
+    if not sb_key:
+        return
+    _USR_SYNC_RUN.add(cod)
+    try:
+        dbp = _usr_db(cod)
+        tmp = dbp + ".tmp"
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as cl:
+            r = await cl.get(f"{SUPABASE_URL}/rest/v1/usuarios_acesso?codigo_acesso=eq.{cod}&select=listas,ativo", headers=sb_headers(sb_key))
+            if r.status_code != 200 or not r.json():
+                return
+            u = r.json()[0]
+            if not u.get("ativo"):
+                return
+            urls = [str(x.get("url") or "").strip() for x in (u.get("listas") or []) if isinstance(x, dict) and x.get("ativa", True) and str(x.get("url") or "").strip()]
+            if not urls:
+                return
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            cn = _sq3.connect(tmp)
+            cn.execute("CREATE TABLE IF NOT EXISTS fontes (titulo TEXT, titulo_norm TEXT, categoria TEXT, temporada INTEGER, episodio INTEGER, url_stream TEXT, logo TEXT)")
+            for url in urls:
+                try:
+                    await _usr_stream_sq3(cl, cn, url)
+                except Exception:
+                    pass
+            cn.execute("CREATE INDEX IF NOT EXISTS idx_tn ON fontes(titulo_norm)")
+            cn.commit()
+            cn.close()
+            os.replace(tmp, dbp)
+    except Exception:
+        pass
+    finally:
+        _USR_SYNC_RUN.discard(cod)
+
 @app.post("/acesso/sincronizar")
 async def acesso_sincronizar(dados:dict,background_tasks:BackgroundTasks):
     cod=str(dados.get("codigo") or "").strip().upper(); forcar=bool(dados.get("forcar",False))
