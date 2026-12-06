@@ -3489,11 +3489,8 @@ async def _indexar_listas_usuario_bg(cod: str, forcar: bool = False):
                 os.remove(tmp)
             cn = _sq3.connect(tmp)
             cn.execute("CREATE TABLE IF NOT EXISTS fontes (titulo TEXT, titulo_norm TEXT, categoria TEXT, temporada INTEGER, episodio INTEGER, url_stream TEXT, logo TEXT)")
-            for url in urls:
-                try:
-                    await _usr_stream_sq3(cl, cn, url)
-                except Exception:
-                    pass
+            # [BLINDADO - INDEXACAO PARALELA LISTAS USUARIO]
+            await _tb_asyncio.gather(*[_usr_stream_sq3(cl, cn, u_it) for u_it in urls], return_exceptions=True)
             cn.execute("CREATE INDEX IF NOT EXISTS idx_tn ON fontes(titulo_norm)")
             cn.commit()
             cn.close()
