@@ -2262,6 +2262,7 @@ import datetime as _dt
 import re as _re
 
 _sync_em_execucao = set()
+_sync_pausadas = set()
 _ultimo_disparo_dia = {}
 _CACHE_META_FIXAS: dict[str, dict] = {}
 
@@ -2499,6 +2500,9 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
                                 linha = linha_raw.strip()
                                 if not linha:
                                     continue
+                                while lista_id in _sync_pausadas:
+                                    await _atualizar_status_lista_fixa(client, lista_id, sb_key, {"rodando": True, "status_texto": f"Pausado em {total_lido} itens..."})
+                                    await _asyncio.sleep(1.5)
                                 if linha.startswith("#EXTINF"):
                                     titulo = linha.split(",", 1)[1].strip() if "," in linha else "Sem título"
                                     grupo = _extrair_attr_m3u(linha, "group-title") or "Geral"
@@ -2659,6 +2663,24 @@ async def sincronizar_lista_fixa_agora(lista_id: int):
         )
     _asyncio.create_task(_motor_sync_lista_fixa(lista_id, item["url"], item.get("nome", "")))
     return {"ok": True, "mensagem": "Sincronização enriquecida em lotes iniciada"}
+
+@app.post("/listas-fixas/{lista_id}/pausar")
+async def pausar_lista_fixa(lista_id: int):
+    _sync_pausadas.add(lista_id)
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        await _atualizar_status_lista_fixa(client, lista_id, sb_key, {"rodando": True, "status_texto": "Pausado pelo admin..."})
+    return {"ok": True, "pausada": True}
+
+@app.post("/listas-fixas/{lista_id}/continuar")
+async def continuar_lista_fixa(lista_id: int):
+    _sync_pausadas.discard(lista_id)
+    if lista_id not in _sync_em_execucao:
+        return await sincronizar_lista_fixa_agora(lista_id)
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        await _atualizar_status_lista_fixa(client, lista_id, sb_key, {"rodando": True, "status_texto": "Retomando sincronizacao..."})
+    return {"ok": True, "pausada": False}
 
 
 # ==============================================================================
