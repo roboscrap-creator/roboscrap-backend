@@ -2292,7 +2292,8 @@ def _normalizar_url_stream(u: str) -> str:
     scheme = (parsed.scheme or "https").lower()
     host = (parsed.hostname or "").lower()
     port = f":{parsed.port}" if parsed.port and not ((scheme == "http" and parsed.port == 80) or (scheme == "https" and parsed.port == 443)) else ""
-    path = _re.sub(r"/+", "/", parsed.path or "")
+    # [BLINDADO - REMOVE SUFIXO /ts EM ROTAS /play/]
+    path = _re.sub(r"(/play/[^/]+)/ts$", r"\1", _re.sub(r"/+", "/", parsed.path or ""), flags=_re.I)
     query = f"?{parsed.query}" if parsed.query else ""
     return f"{scheme}://{host}{port}{path}{query}"
 
@@ -3423,6 +3424,7 @@ async def _usr_stream_sq3(cl,cn,url):
                             tit=l.split(",")[-1].strip() if "," in l else ""
                             cat=_extrair_attr_m3u(l,"group-title"); logo=_extrair_attr_m3u(l,"tvg-logo")
                         elif l and not l.startswith("#") and (l.startswith("http") or l.lower().startswith("magnet:?")):
+                            l=_normalizar_url_stream(l)
                             if tit and not eh_conteudo_adulto(tit,cat,l):
                                 tb,tp,ep=_extrair_serie_ep_m3u(tit); tn=_norm_usr_tit(tb)
                                 lu=l.lower();cl_l=(cat or "").lower()
