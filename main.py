@@ -3470,8 +3470,8 @@ async def acesso_buscar(dados:dict,background_tasks:BackgroundTasks):
         background_tasks.add_task(_indexar_listas_usuario_bg,cod,False)
         return []
     cn=_sq3.connect(dbp)
-    if is_tv and len(tn)>=3: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE titulo_norm=? OR titulo_norm LIKE ? LIMIT 60",(tn,f"%{tn}%")).fetchall()
-    elif is_tv: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE titulo_norm=? OR titulo_norm LIKE ? LIMIT 60",(tn,f"{tn}%")).fetchall()
-    else: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?) LIMIT 60",(tn,tn,f"%{tn}%")).fetchall()
+    if is_tv and len(tn)>=3: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE categoria='TV Ao Vivo' AND (titulo_norm=? OR titulo_norm LIKE ?) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,f"%{tn}%",tn)).fetchall()
+    elif is_tv: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE categoria='TV Ao Vivo' AND (titulo_norm=? OR titulo_norm LIKE ?) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,f"{tn}%",tn)).fetchall()
+    else: rows=cn.execute("SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE categoria!='TV Ao Vivo' AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,tn,f"%{tn}%",tn)).fetchall()
     cn.close()
     return [{"titulo":r[0],"categoria":r[1],"temporada":r[2],"episodio":r[3],"url_stream":r[4],"logo":r[5]} for r in rows]
