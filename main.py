@@ -3500,6 +3500,15 @@ async def _indexar_listas_usuario_bg(cod: str, forcar: bool = False):
     finally:
         _USR_SYNC_RUN.discard(cod)
 
+@app.post("/acesso/validar")
+async def acesso_validar(dados:dict):
+    cod=str(dados.get("codigo") or "").strip().upper(); dev=str(dados.get("device_id") or "").strip()
+    sb_key=os.getenv("SUPABASE_SERVICE_KEY","").strip() or SUPABASE_KEY
+    if not cod or not sb_key: return {"ok":False,"motivo":"Dados ausentes"}
+    async with httpx.AsyncClient(timeout=15.0) as cl:
+        r=await cl.post(f"{SUPABASE_URL}/rest/v1/rpc/validar_acesso_usuario",headers=sb_headers(sb_key),json={"p_codigo":cod,"p_device_id":dev})
+        return r.json() if r.status_code==200 else {"ok":False,"motivo":f"HTTP {r.status_code}"}
+
 @app.post("/acesso/sincronizar")
 async def acesso_sincronizar(dados:dict,background_tasks:BackgroundTasks):
     cod=str(dados.get("codigo") or "").strip().upper(); forcar=bool(dados.get("forcar",False))
