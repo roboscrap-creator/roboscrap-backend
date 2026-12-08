@@ -1879,33 +1879,21 @@ def _eh_jogo_bloqueado(texto: str) -> bool:
     return any(b in low for b in _BLOQUEAR_ESPORTE)
 
 async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
-    canais_br = (
-        "CazéTV", "CazeTV", "Disney+", "Globo", "SporTV", "Premiere", "ESPN",
-        "TNT", "Max", "HBO", "BandSports", "Band", "SBT", "Record",
-        "Prime Video", "DAZN", "Combate", "Nosso Futebol", "YouTube", "Goat",
-    )
+    canais_br = tuple(f"Premiere {i}" for i in range(8,1,-1)) + ("Premiere","SporTV 3","SporTV 2","SporTV","ESPN 4","ESPN 3","ESPN 2","ESPN","Prime Video","BandSports","Nosso Futebol","HBO Max","CazéTV","CazeTV","TV Brasil","Disney+","Combate","YouTube","Record","Globo","Space","Band","DAZN","Goat","TNT","SBT","Max")
     extraidos = []
-    for url in ("https://www.futebolnatv.com.br/jogos-hoje/", "https://www.futebolnatv.com.br/"):
-        try:
-            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-            if r.status_code != 200 or len(r.text) < 500:
-                continue
-            blocos = re.split(r"gamecard", r.text, flags=re.I)
-            if len(blocos) < 3:
-                txt_all = re.sub(r"<[^>]+>", " ", r.text)
-                blocos = re.split(r"(?=\b\d{2}:\d{2}\b)", txt_all)
-            for bl in blocos[1:80]:
-                txt = re.sub(r"<[^>]+>", " ", bl)
-                txt = re.sub(r"\s+", " ", txt).strip()
-                if not txt or _eh_jogo_bloqueado(txt):
-                    continue
-                achados = [c for c in canais_br if c.lower() in txt.lower()]
-                if achados:
-                    extraidos.append({"texto_norm": _norm_esporte(txt), "emissora": " / ".join(dict.fromkeys(achados[:2]))})
-            if extraidos:
-                break
-        except Exception:
-            pass
+    try:
+        r = await client.get("https://mantosdofutebol.com.br/guia-de-jogos-tv-hoje-ao-vivo/", headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code == 200 and len(r.text) > 500:
+            blocos = re.split(r"(?=\b\d{2}h\d{2}\b)", re.sub(r"<[^>]+>", " ", r.text))
+            for bl in blocos[1:90]:
+                txt = re.sub(r"\s+", " ", bl).strip()
+                if not txt or _eh_jogo_bloqueado(txt): continue
+                tl, achados = txt.lower(), []
+                for c in canais_br:
+                    cl = c.lower()
+                    if re.search(r"(?<![a-z0-9])" + re.escape(cl) + r"(?![a-z0-9])", tl) and not any(cl in a.lower() for a in achados): achados.append(c)
+                if achados: extraidos.append({"texto_norm": _norm_esporte(txt), "emissora": " / ".join(dict.fromkeys(achados[:2]))})
+    except Exception: pass
     return extraidos
 
 async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient, forcar: bool = False) -> list:

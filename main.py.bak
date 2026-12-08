@@ -3,8 +3,9 @@ import os
 import re
 import urllib.parse
 from typing import Optional, List
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends
-from urllib.parse import urlparse
+from fastapi.responses import StreamingResponse
+from fastapi import Request, FastAPI, HTTPException, BackgroundTasks, Header, Depends
+from urllib.parse import urlparse, unquote
 
 APP_SECRET = os.getenv("CINEMAX_APP_SECRET", "").strip()
 
@@ -82,9 +83,21 @@ app.add_middleware(
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://kuziampmbltqdqkqyrlb.supabase.co")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
-TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
+TMDB_API_KEY = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
 
 INDICE_M3U: List[dict] = []
+
+
+TERMOS_ADULTOS = (
+    "xxx", "porn", "porno", "sexo", "sexy", "adulto", "adultos", "+18", "18+",
+    "playboy", "sextreme", "venus", "privê", "prive", "redtube", "xvideos",
+    "brazzers", "bangbros", "penthouse", "hustler", "erotic", "erotico",
+    "onlyfans", "hot ", "canal adulto", "hotzone", "sexyhot", "sex prive",
+)
+
+def eh_conteudo_adulto(titulo: str = "", grupo: str = "", url: str = "") -> bool:
+    txt = f" {titulo} {grupo} {url} ".lower()
+    return any(t in txt for t in TERMOS_ADULTOS)
 
 DOMINIOS_MORTOS = (
     "0.0.0.0",
@@ -210,7 +223,7 @@ def parse_lista_mista(conteudo: str) -> List[dict]:
                 "logo": logo_match.group(1) if logo_match else "",
             }
         elif linha.startswith("http://") or linha.startswith("https://") or linha.lower().startswith("magnet:?"):
-            if url_morta(linha):
+            if url_morta(linha) or eh_conteudo_adulto(meta_atual['raw_title'] if meta_atual else '', meta_atual['grupo'] if meta_atual else '', linha):
                 meta_atual = None
                 continue
             raw_title = meta_atual["raw_title"] if meta_atual else ""
@@ -285,7 +298,7 @@ async def enriquecer_tmdb_e_imdb(client: httpx.AsyncClient, query: str, categori
         "banner_url": "",
         "sinopse": "",
         "genero": "",
-        "ano": imdb_info.get("ano_imdb") or 2026,
+        "ano": imdb_info.get("ano_imdb") or None,
         "media_type": imdb_info.get("tipo_imdb", ""),
         "achou": bool(imdb_info.get("capa_imdb")),
     }
@@ -485,7 +498,7 @@ def parse_m3u_or_text_content(conteudo: str) -> list:
             for u in encontrados:
                 fmt = detect_stream_format(u)
                 itens.append({
-                    "titulo": meta_atual.get("titulo") or titulo_inline or limpar_nome_torrent(u.split("/")[-1]),
+                    "titulo": meta_atual.get("titulo") or titulo_inline or _limpar_nome_stream(u.split("/")[-1]),
                     "url": u,
                     "formato": fmt,
                     "tipo": "tv" if fmt in ("TS", "M3U8", "MPD") else "filme",
@@ -499,7 +512,7 @@ def parse_m3u_or_text_content(conteudo: str) -> list:
         titulo_final = meta_atual.get("titulo") or titulo_inline
         if not titulo_final:
             raw_name = unquote(url_candidata.split("?")[0].rstrip("/").split("/")[-1])
-            titulo_final = limpar_nome_torrent(re.sub(r'\.(m3u8|ts|mpd|m3u|mp4|mkv|avi)$', '', raw_name, flags=re.IGNORECASE)) or f"Stream {fmt}"
+            titulo_final = _limpar_nome_stream(re.sub(r'\.(m3u8|ts|mpd|m3u|mp4|mkv|avi)$', '', raw_name, flags=re.IGNORECASE)) or f"Stream {fmt}"
 
         grupo_low = (meta_atual.get("grupo") or "").lower()
         tit_low = titulo_final.lower()
@@ -716,8 +729,8 @@ _status_lote = {"rodando": False, "mensagem": "Nenhum lote executado ainda."}
 async def _processar_lote_bg(req: LoteInteligenteReq):
     global _status_lote
     sb_url = (req.supabase_url or os.getenv("SUPABASE_URL", "https://kuziampmbltqdqkqyrlb.supabase.co")).rstrip("/")
-    sb_key = req.supabase_key or os.getenv("SUPABASE_KEY", "")
-    tmdb_key = req.tmdb_key or os.getenv("TMDB_KEY", "")
+    sb_key = req.supabase_key or os.getenv("SUPABASE_SERVICE_KEY", "")
+    tmdb_key = req.tmdb_key or (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not sb_key:
         _status_lote = {"rodando": False, "mensagem": "Erro: SUPABASE_KEY ausente."}
         return
@@ -761,7 +774,7 @@ async def _processar_lote_bg(req: LoteInteligenteReq):
                     m_grp = re.search(r'group-title="([^"]*)"', l, flags=re.I)
                     ultimo_grupo = m_grp.group(1).strip() if m_grp else ""
                 elif l.startswith("http") or l.lower().startswith("magnet:?"):
-                    if not url_morta(l):
+                    if not url_morta(l) and not eh_conteudo_adulto(ultimo_nome, ultimo_grupo, l):
                         itens_brutos.append((l, ultimo_nome, ultimo_grupo))
                     ultimo_nome, ultimo_grupo = "", ""
 
@@ -881,31 +894,28 @@ class _TorBoxRequest(_TBBaseModel):
     magnet: str
 
 
-@app.post("/stream-torbox", dependencies=[Depends(verificar_app_secret)])
-async def stream_torbox(req: _TorBoxRequest):
+
+# rota /ping duplicada removida
+@app.get("/ping-check")
+async def health_ping():
+    return {"ok": True, "service": "roboscrap-backend"}
+
+async def _obter_link_bruto_torbox(magnet: str, info_hash: str) -> tuple[str, str, str]:
     api_key = _tb_os.getenv("TORBOX_API_KEY", "").strip()
-    cdn_host = _tb_os.getenv("GCORE_CDN_HOST", "").strip()
     if not api_key:
         raise _TBHTTPException(status_code=500, detail="TORBOX_API_KEY nao configurada")
-    if not (req.magnet or "").strip().lower().startswith("magnet:?xt=urn:btih:"):
-        raise _TBHTTPException(status_code=400, detail="Link negado: obrigatório prefixo magnet:?xt=urn:btih:")
 
-    m = _tb_re.search(r"btih:([a-zA-Z0-9]{32,40})", req.magnet, _tb_re.IGNORECASE)
-    info_hash = m.group(1).lower() if m else req.magnet.strip()
-
-    # 1. Retorna imediatamente do cache se valido (< 4h)
     agora = _tb_time.time()
     cached = _TB_CACHE.get(info_hash)
-    if cached and cached["exp"] > agora:
-        return {"url": cached["url"], "file_name": cached["file_name"], "source": "torbox-cache"}
+    if cached and cached.get("raw_url") and cached["exp"] > agora:
+        return cached["raw_url"], cached["file_name"], "torbox-cache"
 
-    # 2. Evita multiplas requisicoes simultaneas para o mesmo filme
     lock = _TB_LOCKS.setdefault(info_hash, _tb_asyncio.Lock())
     async with lock:
         agora = _tb_time.time()
         cached = _TB_CACHE.get(info_hash)
-        if cached and cached["exp"] > agora:
-            return {"url": cached["url"], "file_name": cached["file_name"], "source": "torbox-cache"}
+        if cached and cached.get("raw_url") and cached["exp"] > agora:
+            return cached["raw_url"], cached["file_name"], "torbox-cache"
 
         tb_base = "https://api.torbox.app/v1/api"
         headers = {"Authorization": f"Bearer {api_key}"}
@@ -914,7 +924,7 @@ async def stream_torbox(req: _TorBoxRequest):
             add_res = await client.post(
                 f"{tb_base}/torrents/createtorrent",
                 headers=headers,
-                data={"magnet": req.magnet, "seed": "1", "allow_zip": "false"},
+                data={"magnet": magnet, "seed": "1", "allow_zip": "false"},
             )
             add_data = add_res.json()
             if not add_data.get("success") and "ALREADY" not in str(add_data.get("detail", "")).upper():
@@ -956,20 +966,84 @@ async def stream_torbox(req: _TorBoxRequest):
                 params={"token": api_key, "torrent_id": torrent_id, "file_id": file_id},
             )
             dl_data = dl_res.json()
-            stream_url = dl_data.get("data")
-            if not dl_data.get("success") or not stream_url:
+            raw_url = dl_data.get("data")
+            if not dl_data.get("success") or not raw_url:
                 raise _TBHTTPException(status_code=502, detail="Falha ao gerar link HTTPS no TorBox")
 
-            if cdn_host:
-                stream_url = _tb_re.sub(r"^https?://[^/]+", f"https://{cdn_host}", stream_url)
-
             _TB_CACHE[info_hash] = {
-                "url": stream_url,
+                "raw_url": raw_url,
+                "magnet": magnet,
                 "file_name": file_name,
                 "exp": _tb_time.time() + _TB_TTL_SECONDS,
             }
-            return {"url": stream_url, "file_name": file_name, "source": "torbox"}
+            return raw_url, file_name, "torbox"
 
+@app.api_route("/cdn-stream/{info_hash}", methods=["GET", "HEAD"])
+async def cdn_stream_proxy(info_hash: str, request: Request):
+    clean_hash = _tb_re.sub(r"[^a-zA-Z0-9]", "", info_hash).lower()
+    if len(clean_hash) < 32:
+        raise _TBHTTPException(status_code=400, detail="info_hash inválido")
+
+    cached = _TB_CACHE.get(clean_hash)
+    magnet = (cached or {}).get("magnet") or f"magnet:?xt=urn:btih:{clean_hash}"
+    raw_url, file_name, _ = await _obter_link_bruto_torbox(magnet, clean_hash)
+
+    req_headers = {"User-Agent": "CineMAX-CDN-Origin/1.0"}
+    range_header = request.headers.get("range")
+    if range_header:
+        req_headers["Range"] = range_header
+
+    client = _tb_httpx.AsyncClient(timeout=None, follow_redirects=True)
+    upstream_req = client.build_request(request.method, raw_url, headers=req_headers)
+    upstream_resp = await client.send(upstream_req, stream=True)
+
+    if upstream_resp.status_code in (403, 404, 410):
+        await upstream_resp.aclose()
+        await client.aclose()
+        _TB_CACHE.pop(clean_hash, None)
+        raw_url, file_name, _ = await _obter_link_bruto_torbox(magnet, clean_hash)
+        client = _tb_httpx.AsyncClient(timeout=None, follow_redirects=True)
+        upstream_req = client.build_request(request.method, raw_url, headers=req_headers)
+        upstream_resp = await client.send(upstream_req, stream=True)
+
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=86400, s-maxage=86400",
+        "Access-Control-Allow-Origin": "*",
+    }
+    for h in ("content-length", "content-range", "content-type", "etag", "last-modified"):
+        if h in upstream_resp.headers:
+            resp_headers[h.title()] = upstream_resp.headers[h]
+    if "Content-Type" not in resp_headers:
+        resp_headers["Content-Type"] = "video/mp4" if file_name.lower().endswith(".mp4") else "video/x-matroska"
+
+    async def iter_chunks():
+        try:
+            async for chunk in upstream_resp.aiter_bytes(chunk_size=262144):
+                yield chunk
+        finally:
+            await upstream_resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        iter_chunks(),
+        status_code=upstream_resp.status_code,
+        headers=resp_headers,
+    )
+
+@app.post("/stream-torbox", dependencies=[Depends(verificar_app_secret)])
+async def stream_torbox(req: _TorBoxRequest):
+    if not (req.magnet or "").strip().lower().startswith("magnet:?xt=urn:btih:"):
+        raise _TBHTTPException(status_code=400, detail="Link negado: obrigatório prefixo magnet:?xt=urn:btih:")
+
+    m = _tb_re.search(r"btih:([a-zA-Z0-9]{32,40})", req.magnet, _tb_re.IGNORECASE)
+    info_hash = m.group(1).lower() if m else req.magnet.strip()
+
+    raw_url, file_name, source = await _obter_link_bruto_torbox(req.magnet.strip(), info_hash)
+    cdn_host = (_tb_os.getenv("GCORE_CDN_HOST", "") or "my-site-nxygruop.gcorecdn.com").strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+    stream_url = f"https://{cdn_host}/cdn-stream/{info_hash}" if cdn_host else raw_url
+
+    return {"url": stream_url, "file_name": file_name, "source": f"{source}+gcore"}
 
 # ==========================================
 # BUSCA E CONVERSAO DE LEGENDAS ONLINE
@@ -1091,7 +1165,7 @@ async def aquecer_cdn_lote(req: _AquecerCdnLoteReq, background_tasks: Background
 async def tmdb_details_proxy(media_type: str, tmdb_id: int):
     if media_type not in ("movie", "tv"):
         raise HTTPException(status_code=400, detail="media_type inválido")
-    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not tmdb_key:
         raise HTTPException(status_code=500, detail="TMDB_API_KEY não configurada no servidor")
     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -1110,7 +1184,7 @@ async def tmdb_details_proxy(media_type: str, tmdb_id: int):
 
 @app.get("/tmdb/season/{tmdb_id}/{temporada}", dependencies=[Depends(verificar_app_secret)])
 async def tmdb_season_proxy(tmdb_id: int, temporada: int):
-    tmdb_key = os.getenv("TMDB_API_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
     if not tmdb_key:
         raise HTTPException(status_code=500, detail="TMDB_API_KEY não configurada no servidor")
     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -1121,3 +1195,982 @@ async def tmdb_season_proxy(tmdb_id: int, temporada: int):
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Falha ao consultar temporada TMDB")
         return r.json()
+
+_TRENDING_CACHE = {"exp": 0.0, "semana": [], "mes": []}
+
+@app.get("/tmdb/trending")
+async def tmdb_trending_proxy():
+    import time as _tr_time
+    agora = _tr_time.time()
+    if _TRENDING_CACHE["exp"] > agora and (_TRENDING_CACHE["semana"] or _TRENDING_CACHE["mes"]):
+        return {"semana": _TRENDING_CACHE["semana"], "mes": _TRENDING_CACHE["mes"], "cache": True}
+
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not tmdb_key:
+        return {"semana": [], "mes": [], "erro": "TMDB_API_KEY ausente"}
+
+    semana_ids = []
+    mes_ids = []
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        for pg in (1, 2, 3):
+            try:
+                r = await client.get(
+                    "https://api.themoviedb.org/3/trending/all/week",
+                    params={"api_key": tmdb_key, "language": "pt-BR", "page": pg},
+                )
+                if r.status_code == 200:
+                    for item in (r.json().get("results") or []):
+                        tid = item.get("id")
+                        if tid and tid not in semana_ids:
+                            semana_ids.append(tid)
+            except Exception:
+                pass
+
+        for endpoint in ("movie", "tv"):
+            for pg in (1, 2):
+                try:
+                    r = await client.get(
+                        f"https://api.themoviedb.org/3/{endpoint}/popular",
+                        params={"api_key": tmdb_key, "language": "pt-BR", "page": pg},
+                    )
+                    if r.status_code == 200:
+                        for item in (r.json().get("results") or []):
+                            tid = item.get("id")
+                            if tid and tid not in mes_ids:
+                                mes_ids.append(tid)
+                except Exception:
+                    pass
+
+    if semana_ids or mes_ids:
+        _TRENDING_CACHE["semana"] = semana_ids
+        _TRENDING_CACHE["mes"] = mes_ids
+        _TRENDING_CACHE["exp"] = agora + (6 * 3600)
+
+    return {"semana": semana_ids, "mes": mes_ids, "cache": False}
+
+
+# ==============================================================================
+# ROTAS DE PLATAFORMAS TMDB BR E SINCRONIZACAO DE NOTAS IMDB
+# ==============================================================================
+_PROVIDER_CACHE: dict[str, dict] = {}
+
+PLATAFORMAS_TMDB = {
+    "netflix": {"providers": "8", "networks": "213"},
+    "prime video": {"providers": "119", "networks": "1024"},
+    "hbo max": {"providers": "1899|384", "networks": "49|3186"},
+    "disney+": {"providers": "337", "networks": "2739"},
+    "espn": {"providers": "", "networks": "29"},
+    "telecine": {"providers": "227|683|307", "networks": ""},
+}
+
+
+@app.get("/tmdb/provider-ids")
+async def tmdb_provider_ids(plataforma: str):
+    chave = plataforma.strip().lower()
+    cfg = PLATAFORMAS_TMDB.get(chave)
+    if not cfg:
+        return {"tmdb_ids": [], "titulos": []}
+
+    agora = _tb_time.time()
+    cached = _PROVIDER_CACHE.get(chave)
+    if cached and cached["exp"] > agora:
+        return {"tmdb_ids": cached["ids"], "titulos": cached["titulos"], "cache": True}
+
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not tmdb_key:
+        return {"tmdb_ids": [], "titulos": []}
+
+    ids_encontrados = set()
+    titulos_encontrados = set()
+
+    async def _fetch(client, url, params):
+        try:
+            r = await client.get(url, params=params)
+            if r.status_code == 200:
+                return r.json().get("results") or []
+        except Exception:
+            pass
+        return []
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        tasks = []
+        for media_type in ("movie", "tv"):
+            for pg in range(1, 6):
+                params = {
+                    "api_key": tmdb_key,
+                    "language": "pt-BR",
+                    "watch_region": "BR",
+                    "sort_by": "popularity.desc",
+                    "page": pg,
+                }
+                if cfg["providers"]:
+                    params["with_watch_providers"] = cfg["providers"]
+                elif media_type == "tv" and cfg["networks"]:
+                    params["with_networks"] = cfg["networks"]
+                else:
+                    continue
+                tasks.append(_fetch(client, f"https://api.themoviedb.org/3/discover/{media_type}", params))
+
+        if cfg["networks"]:
+            for pg in range(1, 5):
+                tasks.append(_fetch(client, "https://api.themoviedb.org/3/discover/tv", {
+                    "api_key": tmdb_key,
+                    "language": "pt-BR",
+                    "with_networks": cfg["networks"],
+                    "sort_by": "popularity.desc",
+                    "page": pg,
+                }))
+
+        lotes = await _tb_asyncio.gather(*tasks, return_exceptions=True)
+        for lote in lotes:
+            if not isinstance(lote, list):
+                continue
+            for item in lote:
+                tid = item.get("id")
+                if tid:
+                    ids_encontrados.add(int(tid))
+                t = (item.get("title") or item.get("name") or "").strip().lower()
+                if t:
+                    titulos_encontrados.add(t)
+
+    res_ids = list(ids_encontrados)
+    res_tits = list(titulos_encontrados)
+    if res_ids:
+        _PROVIDER_CACHE[chave] = {
+            "ids": res_ids,
+            "titulos": res_tits,
+            "exp": agora + (12 * 3600),
+        }
+    return {"tmdb_ids": res_ids, "titulos": res_tits, "cache": False}
+
+
+@app.post("/catalog/sync-notas")
+async def sync_notas_imdb_lote(background_tasks: BackgroundTasks, limite: int = 250):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not sb_key or not tmdb_key:
+        raise HTTPException(status_code=500, detail="Chaves SUPABASE_SERVICE_KEY ou TMDB_API_KEY ausentes.")
+
+    async def _worker_sync():
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            r = await client.get(
+                f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,tmdb_id,titulo,categoria,nota_imdb&or=(nota_imdb.is.null,nota_imdb.lte.0)&categoria=neq.TV%20Ao%20Vivo&limit={limite}",
+                headers=sb_headers(sb_key),
+            )
+            if r.status_code != 200:
+                return
+            rows = r.json() or []
+            cache_local = {}
+            for row in rows:
+                tit = (row.get("titulo") or "").strip()
+                cat = (row.get("categoria") or "Filme").strip()
+                tid = row.get("tmdb_id")
+                chave = f"{tid or tit.lower()}"
+                nota = cache_local.get(chave)
+
+                if nota is None:
+                    if tid:
+                        mtype = "tv" if ("série" in cat.lower() or "serie" in cat.lower() or "anime" in cat.lower()) else "movie"
+                        rt = await client.get(f"https://api.themoviedb.org/3/{mtype}/{tid}", params={"api_key": tmdb_key})
+                        if rt.status_code == 200:
+                            v = rt.json().get("vote_average")
+                            if v and float(v) > 0:
+                                nota = round(float(v), 1)
+                    if not nota and tit:
+                        meta = await enriquecer_tmdb_e_imdb(client, tit, cat, tmdb_key)
+                        nota = meta.get("nota_imdb")
+                        if not tid and meta.get("tmdb_id"):
+                            tid = meta.get("tmdb_id")
+                    cache_local[chave] = nota or 0.0
+
+                if nota and nota > 0:
+                    patch_body = {"nota_imdb": nota}
+                    if tid and not row.get("tmdb_id"):
+                        patch_body["tmdb_id"] = tid
+                    await client.patch(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?id=eq.{row['id']}",
+                        headers=sb_headers(sb_key),
+                        json=patch_body,
+                    )
+
+    background_tasks.add_task(_worker_sync)
+    return {"ok": True, "mensagem": f"Sincronização de notas IMDb iniciada em segundo plano (até {limite} obras)."}
+
+
+# ==============================================================================
+# 1. WORKER AUTOMATICO DE PEDIDOS (pedidos_catalogo -> RoboScrap)
+# ==============================================================================
+_STATUS_PEDIDOS = {"rodando": False, "processados": 0, "atendidos": 0, "em_busca": 0, "mensagem": "Aguardando."}
+
+@app.get("/pedidos/status")
+async def status_pedidos():
+    return _STATUS_PEDIDOS
+
+@app.post("/pedidos/processar")
+async def processar_pedidos_pendentes(background_tasks: BackgroundTasks, limite: int = 30):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    if _STATUS_PEDIDOS.get("rodando"):
+        return {"ok": True, "mensagem": "Processamento de pedidos já está em andamento.", "status": _STATUS_PEDIDOS}
+
+    async def _worker_pedidos():
+        global _STATUS_PEDIDOS
+        _STATUS_PEDIDOS = {"rodando": True, "processados": 0, "atendidos": 0, "em_busca": 0, "mensagem": "Lendo pedidos pendentes..."}
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                r = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/pedidos_catalogo?select=id,titulo,tipo,observacao,status&status=eq.pendente&order=criado_em.asc&limit={limite}",
+                    headers=sb_headers(sb_key),
+                )
+                if r.status_code != 200:
+                    _STATUS_PEDIDOS["mensagem"] = f"Erro ao ler pedidos_catalogo (HTTP {r.status_code})."
+                    return
+                pedidos = r.json() or []
+                for ped in pedidos:
+                    pid = ped.get("id")
+                    tit = (ped.get("titulo") or "").strip()
+                    tipo = (ped.get("tipo") or "Filme").strip()
+                    if not pid or not tit:
+                        continue
+
+                    enc = urllib.parse.quote(tit)
+                    chk = await client.get(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,titulo&titulo=ilike.*{enc}*&limit=1",
+                        headers=sb_headers(sb_key),
+                    )
+                    ja_existe = chk.status_code == 200 and bool(chk.json())
+
+                    if ja_existe:
+                        novo_status = "atendido"
+                        obs = "Já disponível no catálogo CineMAX."
+                        _STATUS_PEDIDOS["atendidos"] += 1
+                    else:
+                        meta = await enriquecer_tmdb_e_imdb(client, tit, tipo, tmdb_key) if tmdb_key else {}
+                        match_m3u = next((i for i in INDICE_M3U if tit.lower() in (i.get("titulo") or "").lower()), None)
+                        if match_m3u and not url_morta(match_m3u.get("url_stream", "")):
+                            payload = {
+                                "tmdb_id": meta.get("tmdb_id"),
+                                "titulo": meta.get("titulo") or tit,
+                                "categoria": "Série" if meta.get("media_type") == "tv" else "Filme",
+                                "url_stream": match_m3u["url_stream"],
+                                "formato": match_m3u.get("formato", "mp4"),
+                                "capa_url": meta.get("capa_url") or match_m3u.get("capa_url", ""),
+                                "banner_url": meta.get("banner_url", ""),
+                                "sinopse": meta.get("sinopse", ""),
+                                "genero": meta.get("genero") or "Ação, Aventura",
+                                "ano": meta.get("ano") or 2026,
+                                "nota_imdb": meta.get("nota_imdb"),
+                                "aprovado": True,
+                                "link_ativo": True,
+                            }
+                            await client.post(f"{SUPABASE_URL}/rest/v1/catalogo_midia", headers=sb_headers(sb_key), json=payload)
+                            novo_status = "atendido"
+                            obs = f"Adicionado automaticamente via M3U (TMDB {meta.get('tmdb_id') or '-'})."
+                            _STATUS_PEDIDOS["atendidos"] += 1
+                        else:
+                            novo_status = "em_busca"
+                            obs = f"TMDB: {meta.get('tmdb_id') or 'N/A'} | Nota: {meta.get('nota_imdb') or '-'} | Aguardando fonte."
+                            _STATUS_PEDIDOS["em_busca"] += 1
+
+                    await client.patch(
+                        f"{SUPABASE_URL}/rest/v1/pedidos_catalogo?id=eq.{pid}",
+                        headers=sb_headers(sb_key),
+                        json={"status": novo_status, "observacao": obs},
+                    )
+                    _STATUS_PEDIDOS["processados"] += 1
+
+                _STATUS_PEDIDOS["mensagem"] = f"Concluído: {_STATUS_PEDIDOS['atendidos']} atendidos, {_STATUS_PEDIDOS['em_busca']} em busca."
+        except Exception as e:
+            _STATUS_PEDIDOS["mensagem"] = f"Erro: {e}"
+        finally:
+            _STATUS_PEDIDOS["rodando"] = False
+
+    background_tasks.add_task(_worker_pedidos)
+    return {"ok": True, "mensagem": f"Processamento de até {limite} pedidos iniciado no RoboScrap!"}
+
+
+# ==============================================================================
+# 2. SINCRONIZACAO EM MASSA DE NOTAS IMDB (PARALELA E CONTROLADA)
+# ==============================================================================
+_STATUS_SYNC_NOTAS = {"rodando": False, "lidos": 0, "atualizados": 0, "mensagem": "Aguardando."}
+
+@app.get("/catalog/sync-notas-status")
+async def sync_notas_status():
+    return _STATUS_SYNC_NOTAS
+
+@app.post("/catalog/sync-notas-massa")
+async def sync_notas_massa(background_tasks: BackgroundTasks, limite: int = 1500):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not sb_key or not tmdb_key:
+        raise HTTPException(status_code=500, detail="Chaves SUPABASE_SERVICE_KEY ou TMDB_API_KEY ausentes.")
+    if _STATUS_SYNC_NOTAS.get("rodando"):
+        return {"ok": True, "mensagem": "Sincronização em massa já está rodando.", "status": _STATUS_SYNC_NOTAS}
+
+    async def _worker_massa():
+        global _STATUS_SYNC_NOTAS
+        _STATUS_SYNC_NOTAS = {"rodando": True, "lidos": 0, "atualizados": 0, "mensagem": "Buscando obras sem nota no Supabase..."}
+        sem = _tb_asyncio.Semaphore(5)
+        cache_local = {}
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                rows = []
+                for off in range(0, limite, 500):
+                    take = min(500, limite - off)
+                    r = await client.get(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,tmdb_id,titulo,categoria,nota_imdb&or=(nota_imdb.is.null,nota_imdb.lte.0)&categoria=neq.TV%20Ao%20Vivo&limit={take}&offset={off}",
+                        headers=sb_headers(sb_key),
+                    )
+                    if r.status_code not in (200, 206):
+                        break
+                    lote = r.json() or []
+                    rows.extend(lote)
+                    if len(lote) < take:
+                        break
+
+                _STATUS_SYNC_NOTAS["lidos"] = len(rows)
+                _STATUS_SYNC_NOTAS["mensagem"] = f"Enriquecendo {len(rows)} obras com notas IMDb/TMDB..."
+
+                async def _proc_row(row):
+                    async with sem:
+                        tit = (row.get("titulo") or "").strip()
+                        cat = (row.get("categoria") or "Filme").strip()
+                        tid = row.get("tmdb_id")
+                        chave = f"{tid or tit.lower()}"
+                        nota = cache_local.get(chave)
+                        if nota is None:
+                            if tid:
+                                mtype = "tv" if ("série" in cat.lower() or "serie" in cat.lower() or "anime" in cat.lower()) else "movie"
+                                try:
+                                    rt = await client.get(f"https://api.themoviedb.org/3/{mtype}/{tid}", params={"api_key": tmdb_key})
+                                    if rt.status_code == 200:
+                                        v = rt.json().get("vote_average")
+                                        if v and float(v) > 0:
+                                            nota = round(float(v), 1)
+                                except Exception:
+                                    pass
+                            if not nota and tit:
+                                meta = await enriquecer_tmdb_e_imdb(client, tit, cat, tmdb_key)
+                                nota = meta.get("nota_imdb")
+                                if not tid and meta.get("tmdb_id"):
+                                    tid = meta.get("tmdb_id")
+                            cache_local[chave] = nota or 0.0
+
+                        if nota and nota > 0:
+                            patch_body = {"nota_imdb": nota}
+                            if tid and not row.get("tmdb_id"):
+                                patch_body["tmdb_id"] = tid
+                            try:
+                                rp = await client.patch(
+                                    f"{SUPABASE_URL}/rest/v1/catalogo_midia?id=eq.{row['id']}",
+                                    headers=sb_headers(sb_key),
+                                    json=patch_body,
+                                )
+                                if rp.status_code in (200, 204):
+                                    _STATUS_SYNC_NOTAS["atualizados"] += 1
+                            except Exception:
+                                pass
+
+                for i in range(0, len(rows), 50):
+                    await _tb_asyncio.gather(*[_proc_row(rw) for rw in rows[i:i+50]], return_exceptions=True)
+
+                _STATUS_SYNC_NOTAS["mensagem"] = f"Finalizado! {_STATUS_SYNC_NOTAS['atualizados']}/{len(rows)} obras atualizadas com nota real."
+        except Exception as e:
+            _STATUS_SYNC_NOTAS["mensagem"] = f"Erro: {e}"
+        finally:
+            _STATUS_SYNC_NOTAS["rodando"] = False
+
+    background_tasks.add_task(_worker_massa)
+    return {"ok": True, "mensagem": f"Sincronização em massa iniciada para até {limite} obras!"}
+
+
+# ==============================================================================
+# 3. GESTAO AUTOMATICA DE LINKS QUEBRADOS (APP -> ROBOSCRAP -> SUPABASE)
+# ==============================================================================
+class _LinkQuebradoReq(BaseModel):
+    fonte_id: str = ""
+    url_stream: str = ""
+    titulo: str = ""
+    erro: str = ""
+
+@app.post("/catalog/reportar-quebrado")
+async def reportar_link_quebrado(req: _LinkQuebradoReq):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    if not req.fonte_id and not req.url_stream:
+        return {"ok": False, "mensagem": "fonte_id ou url_stream obrigatorio."}
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        filtro = f"id=eq.{urllib.parse.quote(req.fonte_id)}" if req.fonte_id else f"url_stream=eq.{urllib.parse.quote(req.url_stream)}"
+        r = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?{filtro}",
+            headers=sb_headers(sb_key),
+            json={"link_ativo": False},
+        )
+        return {"ok": r.status_code in (200, 204), "desativado": req.titulo or req.fonte_id}
+
+@app.get("/catalog/links-quebrados")
+async def listar_links_quebrados(limite: int = 100):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,titulo,categoria,url_stream,formato,criado_em&link_ativo=eq.false&order=criado_em.desc&limit={limite}",
+            headers=sb_headers(sb_key),
+        )
+        itens = r.json() if r.status_code == 200 else []
+        return {"total": len(itens), "itens": itens}
+
+
+# ==============================================================================
+# 4. LIMPEZA DE ADULTOS + JOGOS REAIS (CRUZAMENTO ESPN + FUTEBOLNATV)
+# ==============================================================================
+@app.post("/catalog/limpar-adultos")
+async def limpar_adultos_catalogo():
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        raise HTTPException(status_code=500, detail="SUPABASE_SERVICE_KEY ausente.")
+    desativados = 0
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for off in range(0, 10000, 1000):
+            r = await client.get(
+                f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=id,titulo,categoria,genero,url_stream&link_ativo=eq.true&limit=1000&offset={off}",
+                headers=sb_headers(sb_key),
+            )
+            if r.status_code not in (200, 206):
+                break
+            rows = r.json() or []
+            if not rows:
+                break
+            for row in rows:
+                if eh_conteudo_adulto(str(row.get("titulo") or ""), f"{row.get('categoria') or ''} {row.get('genero') or ''}", str(row.get("url_stream") or "")):
+                    await client.patch(
+                        f"{SUPABASE_URL}/rest/v1/catalogo_midia?id=eq.{row['id']}",
+                        headers=sb_headers(sb_key),
+                        json={"link_ativo": False, "aprovado": False},
+                    )
+                    desativados += 1
+            if len(rows) < 1000:
+                break
+    return {"ok": True, "adultos_removidos": desativados}
+
+_SPORTS_CACHE = {"exp": 0.0, "jogos": []}
+_EPG_SPORTS_CACHE = {"exp": 0.0, "canais": []}
+
+_LIGAS_ESPN = [
+    ("soccer", "bra.1", "Brasileirão Série A", 100),
+    ("soccer", "conmebol.libertadores", "Libertadores", 98),
+    ("soccer", "bra.copa_do_brasil", "Copa do Brasil", 96),
+    ("soccer", "uefa.champions", "Champions League", 95),
+    ("soccer", "conmebol.sudamericana", "Sul-Americana", 90),
+    ("soccer", "eng.1", "Premier League", 88),
+    ("soccer", "esp.1", "La Liga", 86),
+    ("soccer", "ita.1", "Serie A Itália", 84),
+    ("soccer", "ger.1", "Bundesliga", 82),
+    ("soccer", "fra.1", "Ligue 1", 80),
+    ("basketball", "nba", "NBA", 87),
+]
+_BLOQUEAR_ESPORTE = (
+    "sub-20", "sub 20", "sub20", "u-20", "u20", "sub-17", "sub 17", "sub-23",
+    "série b", "serie b", "série c", "serie c", "série d", "serie d",
+    "2ª divisão", "segunda divisão", "segunda divisao", "championship", "2. bundesliga",
+)
+_EMISSORAS_US = ("espn+", "paramount+", "peacock", "cbs", "nbc", "usa net", "fox deportes", "tudn", "fubo", "beIN")
+
+def _norm_esporte(s: str) -> str:
+    s = (s or "").lower()
+    for a, b in (("á","a"),("à","a"),("â","a"),("ã","a"),("é","e"),("ê","e"),("í","i"),("ó","o"),("ô","o"),("õ","o"),("ú","u"),("ç","c")):
+        s = s.replace(a, b)
+    return re.sub(r"[^a-z0-9\s]", " ", s).strip()
+
+def _eh_jogo_bloqueado(texto: str) -> bool:
+    low = (texto or "").lower()
+    return any(b in low for b in _BLOQUEAR_ESPORTE)
+
+async def _buscar_canais_futebolnatv(client: httpx.AsyncClient) -> list:
+    canais_br = (
+        "CazéTV", "CazeTV", "Disney+", "Globo", "SporTV", "Premiere", "ESPN",
+        "TNT", "Max", "HBO", "BandSports", "Band", "SBT", "Record",
+        "Prime Video", "DAZN", "Combate", "Nosso Futebol", "YouTube", "Goat",
+    )
+    extraidos = []
+    for url in ("https://www.futebolnatv.com.br/jogos-hoje/", "https://www.futebolnatv.com.br/"):
+        try:
+            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+            if r.status_code != 200 or len(r.text) < 500:
+                continue
+            blocos = re.split(r"gamecard", r.text, flags=re.I)
+            if len(blocos) < 3:
+                txt_all = re.sub(r"<[^>]+>", " ", r.text)
+                blocos = re.split(r"(?=\b\d{2}:\d{2}\b)", txt_all)
+            for bl in blocos[1:80]:
+                txt = re.sub(r"<[^>]+>", " ", bl)
+                txt = re.sub(r"\s+", " ", txt).strip()
+                if not txt or _eh_jogo_bloqueado(txt):
+                    continue
+                achados = [c for c in canais_br if c.lower() in txt.lower()]
+                if achados:
+                    extraidos.append({"texto_norm": _norm_esporte(txt), "emissora": " / ".join(dict.fromkeys(achados[:2]))})
+            if extraidos:
+                break
+        except Exception:
+            pass
+    return extraidos
+
+async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient) -> list:
+    import base64 as _b64
+    agora = _tb_time.time()
+    if _EPG_SPORTS_CACHE["exp"] > agora and _EPG_SPORTS_CACHE["canais"]:
+        return _EPG_SPORTS_CACHE["canais"]
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    if not sb_key:
+        return []
+    try:
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/catalogo_midia?select=titulo,url_stream&link_ativo=eq.true&or=(titulo.ilike.*caze*,titulo.ilike.*disney*,titulo.ilike.*espn*,titulo.ilike.*sportv*,titulo.ilike.*premiere*,titulo.ilike.*tnt*,titulo.ilike.*band*sport*,titulo.ilike.*combate*,titulo.ilike.*paramount*,titulo.ilike.*globo*)&limit=60",
+            headers=sb_headers(sb_key),
+            timeout=8.0,
+        )
+        if r.status_code != 200:
+            return []
+        rows = r.json() or []
+    except Exception:
+        return []
+
+    sem = _tb_asyncio.Semaphore(10)
+    def _dec(raw):
+        s = str(raw or "").strip()
+        try:
+            return _b64.b64decode(s).decode("utf-8", errors="ignore")
+        except Exception:
+            return s
+
+    async def _fetch_epg(row):
+        async with sem:
+            tit = str(row.get("titulo") or "").strip()
+            u_raw = str(row.get("url_stream") or "").strip()
+            pu = urlparse(u_raw)
+            segs = [x for x in pu.path.split("/") if x]
+            user = pwd = sid = ""
+            if len(segs) >= 4 and segs[0] in ("live", "movie"):
+                user, pwd, sid = segs[1], segs[2], re.sub(r"\.[a-zA-Z0-9]+$", "", segs[3])
+            elif len(segs) == 3:
+                user, pwd, sid = segs[0], segs[1], re.sub(r"\.[a-zA-Z0-9]+$", "", segs[2])
+            if not (pu.netloc and user and pwd and sid):
+                return None
+            epg_url = f"{pu.scheme}://{pu.netloc}/player_api.php?username={urllib.parse.quote(user)}&password={urllib.parse.quote(pwd)}&action=get_short_epg&stream_id={sid}&limit=6"
+            try:
+                repg = await client.get(epg_url, timeout=4.0)
+                if repg.status_code != 200:
+                    return None
+                listings = (repg.json() or {}).get("epg_listings") or []
+                textos = []
+                for it in listings:
+                    if isinstance(it, dict):
+                        textos.append(_dec(it.get("title")) + " " + _dec(it.get("description")))
+                junto = _norm_esporte(" ".join(textos))
+                if junto:
+                    return {"titulo": tit, "epg_norm": junto}
+            except Exception:
+                pass
+            return None
+
+    res = await _tb_asyncio.gather(*[_fetch_epg(rw) for rw in rows[:45]], return_exceptions=True)
+    validos = [x for x in res if isinstance(x, dict)]
+    if validos:
+        _EPG_SPORTS_CACHE["canais"] = validos
+        _EPG_SPORTS_CACHE["exp"] = agora + 900
+    return validos
+
+@app.get("/sports/jogos-do-dia")
+async def sports_jogos_do_dia(forcar: bool = False):
+    from datetime import datetime, timedelta
+    agora = _tb_time.time()
+    if not forcar and _SPORTS_CACHE["exp"] > agora and _SPORTS_CACHE["jogos"]:
+        return {"jogos": _SPORTS_CACHE["jogos"], "cache": True}
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        fntv_lista, epg_canais = await _tb_asyncio.gather(
+            _buscar_canais_futebolnatv(client),
+            _buscar_epg_canais_esportivos(client),
+        )
+
+        def _casar_emissora_fntv(casa: str, fora: str, emissora_atual: str) -> str:
+            c1, c2 = _norm_esporte(casa), _norm_esporte(fora)
+            for item in fntv_lista:
+                t = item["texto_norm"]
+                if (len(c1) >= 4 and c1 in t) and (len(c2) >= 4 and c2 in t):
+                    return item["emissora"]
+            for item in fntv_lista:
+                t = item["texto_norm"]
+                if (len(c1) >= 5 and c1 in t) or (len(c2) >= 5 and c2 in t):
+                    return item["emissora"]
+            low_em = (emissora_atual or "").lower()
+            if any(us in low_em for us in _EMISSORAS_US):
+                return ""
+            return emissora_atual
+
+        def _casar_canal_epg(casa: str, fora: str) -> str:
+            c1, c2 = _norm_esporte(casa), _norm_esporte(fora)
+            for c in epg_canais:
+                t = c["epg_norm"]
+                if (len(c1) >= 4 and c1 in t) and (len(c2) >= 4 and c2 in t):
+                    return c["titulo"]
+            for c in epg_canais:
+                t = c["epg_norm"]
+                if (len(c1) >= 5 and c1 in t) or (len(c2) >= 5 and c2 in t):
+                    return c["titulo"]
+            return ""
+
+        async def _buscar_janela(dias: int):
+            encontrados, vistos = [], set()
+            hoje = datetime.utcnow()
+            params_extra = {}
+            if dias > 0:
+                fim = hoje + timedelta(days=dias)
+                params_extra["dates"] = f"{hoje.strftime('%Y%m%d')}-{fim.strftime('%Y%m%d')}"
+
+            async def _fetch_liga(esporte, slug, nome_liga, prio):
+                url = f"https://site.api.espn.com/apis/site/v2/sports/{esporte}/{slug}/scoreboard"
+                try:
+                    r = await client.get(url, params=params_extra)
+                    if r.status_code != 200:
+                        return []
+                    out = []
+                    for ev in (r.json().get("events") or []):
+                        ev_name = str(ev.get("name") or "")
+                        if _eh_jogo_bloqueado(f"{nome_liga} {ev_name}"):
+                            continue
+                        comps = ev.get("competitions") or []
+                        if not comps:
+                            continue
+                        comp = comps[0]
+                        competitors = comp.get("competitors") or []
+                        if len(competitors) < 2:
+                            continue
+                        st = ev.get("status") or {}
+                        state = str((st.get("type") or {}).get("state") or "pre").lower()
+                        if state == "post":
+                            continue
+                        home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+                        away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+                        ht, at = home.get("team") or {}, away.get("team") or {}
+                        t_casa = str(ht.get("shortDisplayName") or ht.get("displayName") or "Time A")
+                        t_fora = str(at.get("shortDisplayName") or at.get("displayName") or "Time B")
+                        if _eh_jogo_bloqueado(f"{t_casa} {t_fora}"):
+                            continue
+                        ao_vivo = state == "in"
+                        emissora = ""
+                        bcasts = comp.get("broadcasts") or []
+                        if bcasts and isinstance(bcasts[0], dict):
+                            names = bcasts[0].get("names") or []
+                            if names:
+                                emissora = str(names[0])
+                        emissora = _casar_emissora_fntv(t_casa, t_fora, emissora)
+                        canal_epg = _casar_canal_epg(t_casa, t_fora)
+                        out.append({
+                            "id": str(ev.get("id") or f"{slug}_{t_casa}_{t_fora}"),
+                            "campeonato": nome_liga,
+                            "timeCasa": t_casa,
+                            "escudoCasa": str(ht.get("logo") or ""),
+                            "placarCasa": str(home.get("score") or "0"),
+                            "timeFora": t_fora,
+                            "escudoFora": str(at.get("logo") or ""),
+                            "placarFora": str(away.get("score") or "0"),
+                            "aoVivo": ao_vivo,
+                            "clock": str(st.get("displayClock") or ""),
+                            "date": str(ev.get("date") or ""),
+                            "emissora": emissora,
+                            "canalExato": canal_epg,
+                            "prioridade": prio + (600 if ao_vivo else 180) + (50 if canal_epg else (30 if emissora else 0)),
+                        })
+                    return out
+                except Exception:
+                    return []
+
+            lotes = await _tb_asyncio.gather(*[_fetch_liga(*lg) for lg in _LIGAS_ESPN], return_exceptions=True)
+            for lote in lotes:
+                if not isinstance(lote, list):
+                    continue
+                for j in lote:
+                    if j["id"] not in vistos:
+                        vistos.add(j["id"])
+                        encontrados.append(j)
+            encontrados.sort(key=lambda x: (-x["prioridade"], x["date"]))
+            return encontrados[:16]
+
+        top = await _buscar_janela(0)
+        if len(top) < 6:
+            top = await _buscar_janela(14)
+        if len(top) < 6:
+            top = await _buscar_janela(30)
+
+    if top:
+        _SPORTS_CACHE["jogos"] = top
+        _SPORTS_CACHE["exp"] = agora + 600
+    return {"jogos": top, "epg_lidos": len(epg_canais), "fntv_lidos": len(fntv_lista), "cache": False}
+
+
+# =====================================================================
+# LISTAS M3U FIXAS + MOTOR AUTOMATICO 500 EM 500 + AGENDADOR DIARIO
+# =====================================================================
+import asyncio as _asyncio
+import datetime as _dt
+import re as _re
+
+_sync_em_execucao = set()
+_ultimo_disparo_dia = {}
+
+class ListaFixaReq(BaseModel):
+    nome: str
+    url: str
+    horario_sync: str = "03:00"
+    ativa: bool = True
+
+def _classificar_item_m3u_rapido(titulo: str, grupo: str, url: str) -> str:
+    txt = f"{grupo} {titulo} {url}".lower()
+    if "/series/" in txt or _re.search(r"s\d{1,2}e\d{1,2}|temporada|episodio", txt):
+        return "Série"
+    if "/movie/" in txt or "filme" in txt or "vod" in txt or txt.endswith((".mp4", ".mkv", ".avi")):
+        return "Filme"
+    if "anime" in txt:
+        return "Anime"
+    return "TV ao Vivo"
+
+def _extrair_attr_m3u(linha: str, attr: str) -> str:
+    m = _re.search(rf'{attr}="([^"]*)"', linha, _re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+async def _atualizar_status_lista_fixa(client, lista_id: int, sb_key: str, dados: dict):
+    try:
+        await client.patch(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}",
+            headers=sb_headers(sb_key),
+            json=dados,
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+async def _enviar_lote_500_supabase(client, lote: list, sb_key: str):
+    if not lote:
+        return 0
+    headers = dict(sb_headers(sb_key))
+    headers["Prefer"] = "resolution=ignore-duplicates,return=minimal"
+    res = await client.post(
+        f"{SUPABASE_URL}/rest/v1/catalogo_midia?on_conflict=url_stream",
+        headers=headers,
+        json=lote,
+        timeout=30.0,
+    )
+    if res.status_code in (200, 201, 204):
+        return len(lote)
+    return 0
+
+async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
+    if lista_id in _sync_em_execucao:
+        return
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    if not sb_key:
+        return
+
+    _sync_em_execucao.add(lista_id)
+    total_lido = 0
+    lote = []
+    vistas_na_sessao = set()
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=None) as client:
+        try:
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                "rodando": True,
+                "status_texto": "Conectando na lista M3U...",
+            })
+
+            meta_atual = None
+            tentativas_headers = [
+                {"User-Agent": "IPTVSmartersPlayer", "Accept": "*/*"},
+                {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "Accept": "*/*", "Accept-Language": "pt-BR,pt;q=0.9"},
+                {"User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; TV Box)", "Accept": "*/*"},
+            ]
+            urls_teste = [url]
+            if url.lower().startswith("https://"):
+                urls_teste.append("http://" + url[8:])
+
+            conectou = False
+            ultimo_erro = None
+            for u_try in urls_teste:
+                for h_try in tentativas_headers:
+                    try:
+                        async with client.stream("GET", u_try, headers=h_try) as resp:
+                            if resp.status_code == 403:
+                                ultimo_erro = f"403 Forbidden ({h_try['User-Agent']})"
+                                continue
+                            resp.raise_for_status()
+                            conectou = True
+                            async for linha_raw in resp.aiter_lines():
+                                linha = linha_raw.strip()
+                                if not linha:
+                                    continue
+                                if linha.startswith("#EXTINF"):
+                                    titulo = linha.split(",", 1)[1].strip() if "," in linha else "Sem título"
+                                    grupo = _extrair_attr_m3u(linha, "group-title") or "Geral"
+                                    logo = _extrair_attr_m3u(linha, "tvg-logo")
+                                    meta_atual = (titulo, grupo, logo)
+                                elif not linha.startswith("#") and (linha.startswith("http://") or linha.startswith("https://")):
+                                    if linha in vistas_na_sessao:
+                                        meta_atual = None
+                                        continue
+                                    vistas_na_sessao.add(linha)
+                                    titulo, grupo, logo = meta_atual or ("Canal", "Geral", "")
+                                    meta_atual = None
+
+                                    cat = _classificar_item_m3u_rapido(titulo, grupo, linha)
+                                    fmt = "m3u8" if ".m3u8" in linha.lower() else ("mp4" if ".mp4" in linha.lower() else "ts")
+                                    lote.append({
+                                        "titulo": titulo[:240],
+                                        "categoria": cat,
+                                        "url_stream": linha,
+                                        "formato": fmt,
+                                        "capa_url": logo,
+                                        "banner_url": "",
+                                        "sinopse": "",
+                                        "genero": grupo[:100] if grupo else "Geral",
+                                        "ano": 2026,
+                                        "resolucao": "HD",
+                                        "tipo_audio": "Dublado",
+                                        "idiomas_audio": ["PT-BR"],
+                                        "aprovado": True,
+                                        "link_ativo": True,
+                                    })
+                                    total_lido += 1
+
+                                    if len(lote) >= 500:
+                                        await _enviar_lote_500_supabase(client, lote, sb_key)
+                                        lote.clear()
+                                        await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                                            "total_lido": total_lido,
+                                            "status_texto": f"Importando automático... {total_lido} itens processados",
+                                        })
+                                        await _asyncio.sleep(0.5)
+                        if conectou:
+                            break
+                    except Exception as ex:
+                        ultimo_erro = str(ex)
+                if conectou:
+                    break
+
+            if not conectou:
+                raise RuntimeError(ultimo_erro or "403 Forbidden em todas as tentativas")
+
+            if lote:
+                await _enviar_lote_500_supabase(client, lote, sb_key)
+                lote.clear()
+
+            agora_iso = _dt.datetime.utcnow().isoformat() + "Z"
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                "rodando": False,
+                "ultimo_sync": agora_iso,
+                "total_lido": total_lido,
+                "status_texto": f"Concluído ({total_lido} itens verificados sem duplicar)",
+            })
+        except Exception as e:
+            await _atualizar_status_lista_fixa(client, lista_id, sb_key, {
+                "rodando": False,
+                "total_lido": total_lido,
+                "status_texto": f"Erro após {total_lido} itens: {str(e)[:120]}",
+            })
+        finally:
+            _sync_em_execucao.discard(lista_id)
+
+async def _loop_agendador_listas_fixas():
+    await _asyncio.sleep(15)
+    while True:
+        try:
+            sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+            if sb_key:
+                agora_br = _dt.datetime.utcnow() - _dt.timedelta(hours=3)
+                hhmm = agora_br.strftime("%H:%M")
+                hoje = agora_br.strftime("%Y-%m-%d")
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    res = await client.get(
+                        f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?ativa=eq.true&select=*",
+                        headers=sb_headers(sb_key),
+                    )
+                    if res.status_code == 200:
+                        for item in res.json():
+                            lid = item.get("id")
+                            if item.get("horario_sync") == hhmm and _ultimo_disparo_dia.get(lid) != hoje:
+                                _ultimo_disparo_dia[lid] = hoje
+                                _asyncio.create_task(_motor_sync_lista_fixa(lid, item["url"], item.get("nome", "")))
+        except Exception:
+            pass
+        await _asyncio.sleep(45)
+
+@app.on_event("startup")
+async def _iniciar_agendador_fixas():
+    _asyncio.create_task(_loop_agendador_listas_fixas())
+
+@app.get("/listas-fixas")
+async def listar_listas_fixas():
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.get(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?order=id.asc",
+            headers=sb_headers(sb_key),
+        )
+        return res.json() if res.status_code == 200 else []
+
+@app.post("/listas-fixas")
+async def salvar_lista_fixa(req: ListaFixaReq):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    headers = dict(sb_headers(sb_key))
+    headers["Prefer"] = "resolution=merge-duplicates,return=representation"
+    payload = {
+        "nome": req.nome.strip(),
+        "url": req.url.strip(),
+        "horario_sync": req.horario_sync.strip(),
+        "ativa": req.ativa,
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.post(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?on_conflict=url",
+            headers=headers,
+            json=payload,
+        )
+        if res.status_code not in (200, 201):
+            raise HTTPException(status_code=400, detail=res.text)
+        return res.json()
+
+@app.delete("/listas-fixas/{lista_id}")
+async def remover_lista_fixa(lista_id: int):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        await client.delete(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}",
+            headers=sb_headers(sb_key),
+        )
+    return {"ok": True}
+
+@app.post("/listas-fixas/{lista_id}/sincronizar")
+async def sincronizar_lista_fixa_agora(lista_id: int):
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.get(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}&select=*",
+            headers=sb_headers(sb_key),
+        )
+        itens = res.json() if res.status_code == 200 else []
+        if not itens:
+            raise HTTPException(status_code=404, detail="Lista fixa não encontrada")
+        item = itens[0]
+    async with httpx.AsyncClient(timeout=15.0) as _c:
+        await _c.patch(
+            f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?id=eq.{lista_id}",
+            headers=sb_headers(sb_key),
+            json={"rodando": True, "status_texto": "Na fila do worker (500 em 500)..."},
+        )
+    return {"ok": True, "mensagem": "Sincronização automática 500 em 500 iniciada"}
