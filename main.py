@@ -2402,6 +2402,9 @@ async def _filtrar_lote_ineditos(client, lote: list, sb_key: str) -> list:
         tid = row.get("tmdb_id")
         tit = str(row.get("titulo") or "").strip().lower()
         epk = (row.get("temporada"), row.get("episodio"))
+        _eh_s = str(row.get("categoria") or "").lower().startswith("s")
+        if _eh_s and ((tid and any(x[0] == str(tid) for x in ex_tid)) or (tit and any(x[0] == tit for x in ex_tit))):
+            continue
         if (tid and (str(tid), *epk) in ex_tid) or (tit and (tit, *epk) in ex_tit):
             continue
         if tid: ex_tid.add((str(tid), *epk))
@@ -2599,7 +2602,13 @@ async def _motor_sync_lista_fixa(lista_id: int, url: str, nome: str = ""):
                                         if total_lido % 2500 == 0: await _atualizar_status_lista_fixa(client, lista_id, sb_key, {"total_lido": total_lido, "status_texto": f"Varrendo novidades: {total_lido} ({total_salvo} novos)"})
                                         continue
                                     chaves_ex.add(ck)
-                                    lote.append(await _montar_item_enriquecido(client, titulo, grupo, logo, url_norm, tmdb_key))
+                                    if total_salvo >= 400:
+                                        continue
+                                    _it = await _montar_item_enriquecido(client, titulo, grupo, logo, url_norm, tmdb_key)
+                                    _ano_i = int(str(_it.get("ano") or 0)[:4]) if str(_it.get("ano") or "")[:4].isdigit() else 0
+                                    if _ano_i > 0 and _ano_i < 2025:
+                                        continue
+                                    lote.append(_it)
                                     if len(lote) >= 100:
                                         total_salvo += await _enviar_lote_supabase(client, lote, sb_key)
                                         lote.clear()
