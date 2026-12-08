@@ -3535,3 +3535,47 @@ async def acesso_buscar(dados:dict,background_tasks:BackgroundTasks):
     else: rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE NOT {_tv} AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,tn,f"%{tn}%",tn)).fetchall()
     cn.close()
     return [{"titulo":r[0],"categoria":r[1],"temporada":r[2],"episodio":r[3],"url_stream":r[4],"logo":r[5]} for r in rows]
+
+_DISPAROS_3X_FEITO = {}
+_HORARIOS_3X = ("06:00", "13:00", "20:00")
+
+async def _executar_rotina_3x():
+    try:
+        await sports_jogos_do_dia(forcar=True)
+    except Exception:
+        pass
+    sb_key = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    if not sb_key:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as cl:
+            ru = await cl.get(f"{SUPABASE_URL}/rest/v1/usuarios_acesso?ativo=eq.true&select=codigo_acesso", headers=sb_headers(sb_key))
+            if ru.status_code == 200:
+                for u in ru.json():
+                    cod = str(u.get("codigo_acesso") or "").strip().upper()
+                    if cod:
+                        await _indexar_listas_usuario_bg(cod, True)
+            rf = await cl.get(f"{SUPABASE_URL}/rest/v1/listas_m3u_fixas?ativa=eq.true&select=id,url,nome", headers=sb_headers(sb_key))
+            if rf.status_code == 200:
+                for it in rf.json():
+                    await _motor_sync_lista_fixa(it["id"], it["url"], it.get("nome", ""))
+    except Exception:
+        pass
+
+async def _loop_disparos_3x_dia():
+    await _asyncio.sleep(20)
+    while True:
+        try:
+            ag = _dt.datetime.utcnow() - _dt.timedelta(hours=3)
+            hhmm, hoje = ag.strftime("%H:%M"), ag.strftime("%Y-%m-%d")
+            if hhmm in _HORARIOS_3X and _DISPAROS_3X_FEITO.get(hhmm) != hoje:
+                _DISPAROS_3X_FEITO[hhmm] = hoje
+                _asyncio.create_task(_executar_rotina_3x())
+        except Exception:
+            pass
+        await _asyncio.sleep(40)
+
+@app.on_event("startup")
+async def _iniciar_rotina_3x():
+    _asyncio.create_task(_loop_disparos_3x_dia())
+
