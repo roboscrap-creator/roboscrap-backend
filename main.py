@@ -2803,6 +2803,44 @@ async def _loop_agendador_listas_fixas():
             pass
         await _asyncio.sleep(45)
 
+async def _reindexar_todos_usuarios_bg():
+    sb = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as cl:
+            r = await cl.get(f"{SUPABASE_URL}/rest/v1/usuarios_acesso?select=codigo&ativo=eq.true&limit=200", headers=sb_headers(sb))
+            us = (r.json() or []) if r.status_code == 200 else []
+        for u in us:
+            cod = str(u.get("codigo") or "").strip().upper()
+            if cod:
+                await _indexar_listas_usuario_bg(cod, True)
+                await _asyncio.sleep(2)
+    except Exception:
+        pass
+
+async def _loop_watchdog_supabase():
+    await _asyncio.sleep(25)
+    await _reindexar_todos_usuarios_bg()
+    caiu = False
+    while True:
+        await _asyncio.sleep(90)
+        sb = os.getenv("SUPABASE_SERVICE_KEY", "") or SUPABASE_KEY
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as cl:
+                r = await cl.get(f"{SUPABASE_URL}/rest/v1/usuarios_acesso?select=codigo&ativo=eq.true&limit=1", headers=sb_headers(sb))
+            if r.status_code == 200:
+                if caiu:
+                    caiu = False
+                    await _asyncio.sleep(5)
+                    await _reindexar_todos_usuarios_bg()
+            else:
+                caiu = True
+        except Exception:
+            caiu = True
+
+@app.on_event("startup")
+async def _iniciar_watchdog_supabase():
+    _asyncio.create_task(_loop_watchdog_supabase())
+
 @app.on_event("startup")
 async def _iniciar_agendador_fixas():
     _asyncio.create_task(_loop_agendador_listas_fixas())
