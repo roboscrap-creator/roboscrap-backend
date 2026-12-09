@@ -1846,6 +1846,46 @@ async def limpar_adultos_catalogo():
     return {"ok": True, "adultos_removidos": desativados}
 
 _SPORTS_CACHE = {"exp": 0.0, "jogos": []}
+_TABELAS_CACHE = {}
+
+@app.get("/sports/tabelas")
+async def sports_tabelas(liga: str = "bra.1"):
+    lg = re.sub(r"[^a-z0-9\.]", "", (liga or "bra.1").lower()) or "bra.1"
+    ag = _tb_time.time()
+    c = _TABELAS_CACHE.get(lg)
+    if c and c["exp"] > ag and c["linhas"]:
+        return {"liga": lg, "linhas": c["linhas"], "cache": True}
+    linhas = []
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as cl:
+            r = await cl.get(f"https://site.api.espn.com/apis/v2/sports/soccer/{lg}/standings")
+            if r.status_code == 200:
+                d = r.json() or {}
+                grupos = d.get("children") or [d]
+                for g in grupos:
+                    gn = str(g.get("name") or "")
+                    ents = ((g.get("standings") or {}).get("entries")) or []
+                    for idx, e in enumerate(ents, 1):
+                        tm = e.get("team") or {}
+                        st = {x.get("name"): x.get("value") for x in (e.get("stats") or []) if isinstance(x, dict)}
+                        lg0 = ((tm.get("logos") or [{}])[0]).get("href") or ""
+                        linhas.append({
+                            "pos": int(st.get("rank") or idx),
+                            "time": str(tm.get("shortDisplayName") or tm.get("displayName") or ""),
+                            "escudo": str(lg0),
+                            "pts": int(st.get("points") or 0),
+                            "j": int(st.get("gamesPlayed") or 0),
+                            "v": int(st.get("wins") or 0),
+                            "e": int(st.get("ties") or 0),
+                            "d": int(st.get("losses") or 0),
+                            "sg": int(st.get("pointDifferential") or 0),
+                            "grupo": gn if len(grupos) > 1 else "",
+                        })
+    except Exception:
+        pass
+    if linhas:
+        _TABELAS_CACHE[lg] = {"exp": ag + 1800, "linhas": linhas}
+    return {"liga": lg, "linhas": linhas, "cache": False}
 _EPG_SPORTS_CACHE = {"exp": 0.0, "canais": []}
 
 _LIGAS_ESPN = [
