@@ -2108,6 +2108,33 @@ async def _buscar_jogos_mantos(client):
     except Exception: pass
     return out
 
+_ESCUDOS_CACHE = {}
+
+async def _buscar_escudo_time(client, nome: str) -> str:
+    k = _norm_esporte(nome)
+    if not k: return ""
+    if k in _ESCUDOS_CACHE: return _ESCUDOS_CACHE[k]
+    q = urllib.parse.quote(k)
+    url = ""
+    try:
+        r = await client.get(f"https://www.thesportsdb.com/api/v1/json/3/searchteams.php?t={q}", timeout=3.5)
+        if r.status_code == 200:
+            tms = (r.json() or {}).get("teams") or []
+            soc = next((t for t in tms if str(t.get("strSport") or "").lower() == "soccer"), tms[0] if tms else None)
+            if soc: url = str(soc.get("strBadge") or soc.get("strTeamBadge") or "")
+    except Exception: pass
+    if not url:
+        try:
+            r2 = await client.get(f"https://site.web.api.espn.com/apis/common/v3/search?query={q}&type=team&limit=2", timeout=3.5)
+            if r2.status_code == 200:
+                its = (r2.json() or {}).get("items") or []
+                if its:
+                    imgs = its[0].get("images") or []
+                    url = str((imgs[0].get("url") if imgs else "") or its[0].get("image") or "")
+        except Exception: pass
+    _ESCUDOS_CACHE[k] = url
+    return url
+
 @app.get("/sports/jogos-do-dia")
 async def sports_jogos_do_dia(forcar: bool = False):
     from datetime import datetime, timedelta
@@ -2332,6 +2359,15 @@ async def sports_jogos_do_dia(forcar: bool = False):
             fn.append(e)
         fn.sort(key=lambda x:(-x["prioridade"],x["date"]))
         top=fn[:24]
+        falt_esc = {j[c] for j in top for c in ("timeCasa","timeFora") if not j.get("escudoCasa" if c=="timeCasa" else "escudoFora")}
+        if falt_esc:
+            sem_e = _tb_asyncio.Semaphore(8)
+            async def _get_e(nm):
+                async with sem_e: return nm, await _buscar_escudo_time(client, nm)
+            mp_e = dict(await _tb_asyncio.gather(*[_get_e(nm) for nm in falt_esc]))
+            for j in top:
+                if not j.get("escudoCasa"): j["escudoCasa"] = mp_e.get(j["timeCasa"], "")
+                if not j.get("escudoFora"): j["escudoFora"] = mp_e.get(j["timeFora"], "")
 
     if top:
         _SPORTS_CACHE["jogos"]=top
