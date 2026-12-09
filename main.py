@@ -2033,6 +2033,41 @@ async def _buscar_epg_canais_esportivos(client: httpx.AsyncClient, forcar: bool 
         _EPG_SPORTS_CACHE["exp"] = agora + 900
     return validos
 
+async def _buscar_jogos_mantos(client):
+    import html as _hm
+    from datetime import datetime, timedelta, timezone
+    cb=("CazéTV","CazeTV","GETV","Disney+","Globo","SporTV 3","SporTV 2","SporTV",)+tuple(f"Premiere {n}" for n in range(8,1,-1))+("Premiere","ESPN 4","ESPN 3","ESPN 2","ESPN","TNT","Space","HBO Max","Max","BandSports","Band","SBT","Record News","Record","TV Brasil","SportyNet","XSports","Prime Video","DAZN","Combate","Nosso Futebol","YouTube","Goat","NSports")
+    out,ag=[],_tb_time.time()
+    try:
+        r=await client.get("https://mantosdofutebol.com.br/guia-de-jogos-tv-hoje-ao-vivo/",headers={"User-Agent":"Mozilla/5.0"})
+        if r.status_code!=200 or len(r.text)<500: return []
+        t=_hm.unescape(re.sub(r"<br\s*/?>|</p>|</div>|</li>|</h[1-6]>","\n",r.text,flags=re.I))
+        t=re.sub(r"<[^>]+>"," ",t)
+        brt=datetime.utcnow()-timedelta(hours=3)
+        dc,mc=brt.day,brt.month
+        lns=[re.sub(r"\s+"," ",l).strip() for l in t.splitlines() if l.strip()]
+        i=0
+        while i<len(lns):
+            ln=lns[i]
+            md=re.search(r"(?:Segunda|Terça|Terca|Quarta|Quinta|Sexta|Sábado|Sabado|Domingo)\s+[–\-]\s+(\d{2})/(\d{2})",ln,re.I)
+            if md: dc,mc=int(md.group(1)),int(md.group(2)); i+=1; continue
+            mj=re.match(r"^(\d{2})h(\d{2})\s+[–\-]\s+(.+?)\s+x\s+(.+?)\s+[–\-]\s+(.+)$",ln,re.I)
+            if mj:
+                hh,mm,ca,fo,cp=int(mj.group(1)),int(mj.group(2)),mj.group(3).strip(),mj.group(4).strip(),mj.group(5).strip()
+                ct=lns[i+1].lower() if i+1<len(lns) and lns[i+1].lower().startswith("canais:") else ""
+                if ct: i+=1
+                ach=[]
+                for c in cb:
+                    if c.lower() in ct and not any(c.lower() in x.lower() for x in ach): ach.append("CazéTV" if c.lower()=="cazetv" else c)
+                try:
+                    dt=datetime(brt.year+(1 if mc==1 and brt.month==12 else 0),mc,dc,hh,mm,tzinfo=timezone.utc)+timedelta(hours=3)
+                    diso,av=dt.strftime("%Y-%m-%dT%H:%M:%SZ"),(dt.timestamp()<=ag<=dt.timestamp()+6900)
+                except Exception: diso,av="",False
+                out.append({"timeCasa":ca,"timeFora":fo,"campeonato":cp,"emissora":" / ".join(ach[:3]),"date":diso,"aoVivo":av})
+            i+=1
+    except Exception: pass
+    return out
+
 @app.get("/sports/jogos-do-dia")
 async def sports_jogos_do_dia(forcar: bool = False):
     from datetime import datetime, timedelta
@@ -2041,7 +2076,8 @@ async def sports_jogos_do_dia(forcar: bool = False):
         return {"jogos": _SPORTS_CACHE["jogos"], "cache": True}
 
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        fntv_lista, epg_canais = await _tb_asyncio.gather(
+        mantos_lista, fntv_lista, epg_canais = await _tb_asyncio.gather(
+            _buscar_jogos_mantos(client),
             _buscar_canais_futebolnatv(client),
             _buscar_epg_canais_esportivos(client, forcar=forcar),
         )
@@ -2233,19 +2269,34 @@ async def sports_jogos_do_dia(forcar: bool = False):
                     if j["id"] not in vistos:
                         vistos.add(j["id"])
                         encontrados.append(j)
-            encontrados.sort(key=lambda x: (-x["prioridade"], x["date"]))
-            return encontrados[:16]
+            return encontrados
 
-        top = await _buscar_janela(0)
-        if len(top) < 6:
-            top = await _buscar_janela(14)
-        if len(top) < 6:
-            top = await _buscar_janela(30)
+        ej=await _buscar_janela(0)
+        if len(mantos_lista)<4 and len(ej)<6: ej=await _buscar_janela(14)
+        us,fn=set(),[]
+        for k,m in enumerate(mantos_lista):
+            v1,v2=_variantes_time(m["timeCasa"]),_variantes_time(m["timeFora"])
+            me=next((e for e in ej if e["id"] not in us and _time_no_texto(v1,_norm_esporte(e["timeCasa"]+" "+e["timeFora"])) and _time_no_texto(v2,_norm_esporte(e["timeCasa"]+" "+e["timeFora"]))),None)
+            if me: us.add(me["id"])
+            em=m["emissora"] or (me["emissora"] if me else "")
+            di=me["date"] if me and me.get("date") else m["date"]
+            av=me["aoVivo"] if me else m["aoVivo"]
+            ce=_casar_canal_epg(m["timeCasa"],m["timeFora"],di,em)
+            pb=140 if any(w in m["campeonato"].lower() for w in ("brasileir","copa do brasil","libertadores","champions","intercontinental","sul-americana","selecao","seleção")) else 120
+            fn.append({"id":me["id"] if me else f"mantos_{k}","campeonato":m["campeonato"],"timeCasa":m["timeCasa"],"escudoCasa":me["escudoCasa"] if me else "","placarCasa":me["placarCasa"] if me else "0","timeFora":m["timeFora"],"escudoFora":me["escudoFora"] if me else "","placarFora":me["placarFora"] if me else "0","aoVivo":av,"clock":me["clock"] if me else "","date":di,"emissora":em,"canalExato":ce,"prioridade":pb+(600 if av else 220)+(50 if ce else (30 if em else 0))})
+        vs={x["id"] for x in fn}
+        for e in ej:
+            if e["id"] in us or e["id"] in vs: continue
+            vs.add(e["id"])
+            if "nba" in e["campeonato"].lower(): e["prioridade"]=min(e["prioridade"],225 if not e["aoVivo"] else 665)
+            fn.append(e)
+        fn.sort(key=lambda x:(-x["prioridade"],x["date"]))
+        top=fn[:24]
 
     if top:
-        _SPORTS_CACHE["jogos"] = top
-        _SPORTS_CACHE["exp"] = agora + 600
-    return {"jogos": top, "epg_lidos": len(epg_canais), "fntv_lidos": len(fntv_lista), "cache": False}
+        _SPORTS_CACHE["jogos"]=top
+        _SPORTS_CACHE["exp"]=agora+600
+    return {"jogos":top,"mantos_lidos":len(mantos_lista),"epg_lidos":len(epg_canais),"fntv_lidos":len(fntv_lista),"cache":False}
 
 
 _SEM_ENRIQUECER = _tb_asyncio.Semaphore(4)
