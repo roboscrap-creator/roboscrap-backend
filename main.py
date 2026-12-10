@@ -3575,7 +3575,7 @@ async def tmdb_corrigir_anos(background_tasks: BackgroundTasks, limite: int = 20
 @app.on_event("startup")
 async def _iniciar_auto_sync_nuvem():
     async def _loop_6h():
-        await _tb_asyncio.sleep(30)
+        await _tb_asyncio.sleep(3600)
         port = os.getenv("PORT", "10000")
         while True:
             try:
