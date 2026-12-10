@@ -2548,9 +2548,9 @@ async def _enviar_lote_supabase(client, lote: list, sb_key: str):
     for tentativa in range(3):
         try:
             res = await client.post(
-                f"{SUPABASE_URL}/rest/v1/catalogo_midia?on_conflict=url_stream",
-                headers=headers,
-                json=[{k: v for k, v in row.items() if k in await _obter_colunas_midia(client, SUPABASE_URL, sb_key)} for row in lote],
+                "https://vps-e2db130e.vps.ovh.ca/vps-db/inserir_lote",
+                headers={"X-Vps-Key": "cinemax_vps_2026"},
+                json={"itens": lote},
                 timeout=30.0,
             )
             if res.status_code in (200, 201, 204):
