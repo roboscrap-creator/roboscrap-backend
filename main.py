@@ -321,17 +321,30 @@ async def enriquecer_tmdb_e_imdb(client: httpx.AsyncClient, query: str, categori
                 elif df.get("tv_results"):
                     top, media_type = df["tv_results"][0], "tv"
 
+        wtv=categoria.lower() in ("série","serie","anime","infantil","kids")
+        wmv=categoria.lower()=="filme"
+        if top is not None and not imdb_id_forcado.strip() and ((wtv and media_type=="movie") or (wmv and media_type=="tv")):top=None
         if top is None and query.strip():
-            r_search = await client.get(
-                "https://api.themoviedb.org/3/search/multi",
-                params={"api_key": tmdb_key, "query": query.strip(), "language": "pt-BR"},
-                timeout=8.0,
-            )
-            if r_search.status_code == 200:
-                res_list = [x for x in (r_search.json().get("results") or []) if x.get("media_type") in ("movie", "tv")]
-                if res_list:
-                    top = res_list[0]
-                    media_type = top.get("media_type", "movie")
+            ep="https://api.themoviedb.org/3/search/"+("tv" if wtv else ("movie" if wmv else "multi"))
+            rs=await client.get(ep,params={"api_key":tmdb_key,"query":query.strip(),"language":"pt-BR"},timeout=8.0)
+            if rs.status_code==200:
+                md="tv" if wtv else ("movie" if wmv else "")
+                rl=[x for x in (rs.json().get("results") or []) if (x.get("media_type") or md) in ("movie","tv")]
+                import unicodedata as _ud
+                def _w(t):return re.sub(r"[^a-z0-9 ]"," ",_ud.normalize("NFKD",str(t or "").lower()).encode("ascii","ignore").decode()).split()
+                qw=_w(query);qs=" ".join(qw)
+                def _sc(x):
+                    mt=x.get("media_type") or md;bt=-9999.0
+                    for cd in (x.get("title"),x.get("name"),x.get("original_title"),x.get("original_name")):
+                        cw=_w(cd)
+                        if not cw:continue
+                        sc=1000.0 if " ".join(cw)==qs else (200.0+100.0*len(qw)/max(1,len(cw)) if qw and all(w in cw for w in qw) else -500.0)
+                        if sc>bt:bt=sc
+                    if (wtv and mt=="tv") or (wmv and mt=="movie"):bt+=500.0
+                    return bt+min(float(x.get("popularity") or 0),50.0)
+                if rl:
+                    rl.sort(key=_sc,reverse=True)
+                    if _sc(rl[0])>0:top=rl[0];media_type=top.get("media_type") or md or "movie"
 
         if top:
             tmdb_id = top.get("id")
