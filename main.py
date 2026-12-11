@@ -321,6 +321,7 @@ async def enriquecer_tmdb_e_imdb(client: httpx.AsyncClient, query: str, categori
                 elif df.get("tv_results"):
                     top, media_type = df["tv_results"][0], "tv"
 
+        # [BLINDADO - MATCH EXATO TMDB CATEGORIA] Prioriza titulo exato e categoria correta no TMDB sem trocar por obra parecida.
         wtv=categoria.lower() in ("série","serie","anime","infantil","kids")
         wmv=categoria.lower()=="filme"
         if top is not None and not imdb_id_forcado.strip() and ((wtv and media_type=="movie") or (wmv and media_type=="tv")):top=None
