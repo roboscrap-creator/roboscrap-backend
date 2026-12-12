@@ -1177,7 +1177,21 @@ async def aquecer_cdn_lote(req: _AquecerCdnLoteReq, background_tasks: Background
 # ==========================================
 # PROXY TMDB PROTEGIDO (SEM EXPOR KEY NO APK)
 # ==========================================
-@app.get("/tmdb/details/{media_type}/{tmdb_id}", dependencies=[Depends(verificar_app_secret)])
+@app.get("/tmdb/search/{media_type}")
+async def tmdb_search_proxy(media_type: str, q: str = ""):
+    if media_type not in ("movie", "tv") or len(q.strip()) < 2:
+        return {"results": []}
+    tmdb_key = (os.getenv("TMDB_API_KEY") or os.getenv("TMDB_KEY") or "").strip()
+    if not tmdb_key:
+        return {"results": []}
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        r = await client.get(
+            f"https://api.themoviedb.org/3/search/{media_type}",
+            params={"api_key": tmdb_key, "language": "pt-BR", "query": q.strip()},
+        )
+        return r.json() if r.status_code == 200 else {"results": []}
+
+@app.get("/tmdb/details/{media_type}/{tmdb_id}")
 async def tmdb_details_proxy(media_type: str, tmdb_id: int):
     if media_type not in ("movie", "tv"):
         raise HTTPException(status_code=400, detail="media_type inválido")
