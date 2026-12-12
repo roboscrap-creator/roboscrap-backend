@@ -3725,7 +3725,9 @@ async def acesso_buscar(dados:dict,background_tasks:BackgroundTasks):
     cn=_sq3.connect(dbp)
     _tv="(categoria='TV Ao Vivo' OR (temporada IS NULL AND episodio IS NULL AND lower(url_stream) NOT LIKE '%.mp4%' AND lower(url_stream) NOT LIKE '%.mkv%' AND lower(url_stream) NOT LIKE '%/movie/%' AND lower(url_stream) NOT LIKE '%/series/%' AND lower(categoria) NOT LIKE '%filme%' AND lower(categoria) NOT LIKE '%movie%' AND lower(categoria) NOT LIKE '%serie%'))"
     if is_tv: rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE {_tv} AND (titulo_norm=? OR titulo_norm LIKE ?) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,f"%{tn}%" if len(tn)>=3 else f"{tn}%",tn)).fetchall()
-    else: rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE NOT {_tv} AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,tn,f"%{tn}%",tn)).fetchall()
+    else:
+        lim=min(max(int(dados.get("limit") or 1500),60),3000)
+        rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE NOT {_tv} AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC, COALESCE(temporada,0) ASC, COALESCE(episodio,0) ASC LIMIT ?",(tn,tn,f"%{tn}%",tn,lim)).fetchall()
     cn.close()
     return [{"titulo":r[0],"categoria":r[1],"temporada":r[2],"episodio":r[3],"url_stream":r[4],"logo":r[5]} for r in rows]
 
