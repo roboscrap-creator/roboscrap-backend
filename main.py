@@ -3719,15 +3719,16 @@ async def acesso_buscar(dados:dict,background_tasks:BackgroundTasks):
     if not cod or len(tn)<2: return []
     dbp=_usr_db(cod)
     if not os.path.exists(dbp):
-        background_tasks.add_task(_indexar_listas_usuario_bg,cod,False)
-        return []
+        await _indexar_listas_usuario_bg(cod,False)
+        for _ in range(40):
+            if os.path.exists(dbp) or cod not in _USR_SYNC_RUN: break
+            await asyncio.sleep(0.5)
+        if not os.path.exists(dbp): return []
     # [BLINDADO - BUSCA TV NUVEM SEM TRAVA CATEGORIA]
     cn=_sq3.connect(dbp)
     _tv="(categoria='TV Ao Vivo' OR (temporada IS NULL AND episodio IS NULL AND lower(url_stream) NOT LIKE '%.mp4%' AND lower(url_stream) NOT LIKE '%.mkv%' AND lower(url_stream) NOT LIKE '%/movie/%' AND lower(url_stream) NOT LIKE '%/series/%' AND lower(categoria) NOT LIKE '%filme%' AND lower(categoria) NOT LIKE '%movie%' AND lower(categoria) NOT LIKE '%serie%'))"
     if is_tv: rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE {_tv} AND (titulo_norm=? OR titulo_norm LIKE ?) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC LIMIT 60",(tn,f"%{tn}%" if len(tn)>=3 else f"{tn}%",tn)).fetchall()
-    else:
-        lim=min(max(int(dados.get("limit") or 1500),60),3000)
-        rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE NOT {_tv} AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC, COALESCE(temporada,0) ASC, COALESCE(episodio,0) ASC LIMIT ?",(tn,tn,f"%{tn}%",tn,lim)).fetchall()
+    else: rows=cn.execute(f"SELECT titulo,categoria,temporada,episodio,url_stream,logo FROM fontes WHERE NOT {_tv} AND (titulo_norm=? OR (length(?)>=4 AND titulo_norm LIKE ?)) ORDER BY (titulo_norm=?) DESC, length(titulo_norm) ASC, COALESCE(temporada,0) ASC, COALESCE(episodio,0) ASC",(tn,tn,f"%{tn}%",tn)).fetchall()
     cn.close()
     return [{"titulo":r[0],"categoria":r[1],"temporada":r[2],"episodio":r[3],"url_stream":r[4],"logo":r[5]} for r in rows]
 
